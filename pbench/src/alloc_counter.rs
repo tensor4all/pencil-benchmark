@@ -27,9 +27,14 @@ fn record_add(bytes: usize) {
 }
 
 fn record_sub(bytes: usize) {
-    let _ = LIVE_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-        Some(cur.saturating_sub(bytes))
-    });
+    let mut cur = LIVE_BYTES.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(bytes);
+        match LIVE_BYTES.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 // SAFETY: delegates directly to `std::alloc::System`, updating atomic counters only after
