@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -24,10 +26,13 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
+      - name: Materialise pinned pencil-rs source
+        run: ./scripts/setup_extern_deps.sh
+
       - name: Validate campaign and suite declarations
         run: python -m campaign_toolkit.declarations
 
-      - name: Run T0 gate checker contract tests
+      - name: Run T0 gate checker and end-to-end publication contract tests
         run: python -m unittest discover -s tests -v
 
       - name: Validate pin file format
@@ -46,102 +51,75 @@ jobs:
 
       - name: Validate recorded runs, T0 gates, and rendered result index
         run: |
-          ./scripts/setup_extern_deps.sh
           python - <<'PY'
-          import importlib.util, pathlib, subprocess, sys, yaml
-          from campaign_toolkit.campaign import page_source
-          from campaign_toolkit.check_generated import record_pages
+          import importlib.util, os, pathlib, sys
 
           root = pathlib.Path(".").resolve()
-          data_root = root / "data" / "results"
-          result_root = root / "result"
-          manifests = sorted(data_root.rglob("run.yaml")) if data_root.is_dir() else []
-          pages = record_pages(result_root) if result_root.is_dir() else []
+          spec = importlib.util.spec_from_file_location(
+              "check_t0_gates", root / "scripts" / "check_t0_gates.py"
+          )
+          checker = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(checker)
 
-          if manifests:
-              for mpath in manifests:
-                  rel_parts = mpath.relative_to(data_root).parts
-                  if len(rel_parts) != 4:
-                      sys.exit(
-                          f"ERROR: unexpected manifest layout {mpath}; expected data/results/<profile>/<suite>/<run>/run.yaml"
-                      )
-              subprocess.run(
-                  [sys.executable, "scripts/validate_run.py", *(str(m) for m in manifests)],
-                  check=True,
-              )
-              spec = importlib.util.spec_from_file_location(
-                  "check_t0_gates", root / "scripts" / "check_t0_gates.py"
-              )
-              checker = importlib.util.module_from_spec(spec)
-              spec.loader.exec_module(checker)
-              gates_yaml = root / "benchmarks" / "t0-gates.yaml"
-              t0_sha = str(yaml.safe_load(gates_yaml.read_text(encoding="utf-8"))["baseline_commit"])
-              validated_run_dirs: set[pathlib.Path] = set()
-              for mpath in manifests:
-                  run_dir = mpath.parent.resolve()
-                  manifest = yaml.safe_load(mpath.read_text(encoding="utf-8"))
-                  lib_commit = (manifest.get("library") or {}).get("commit")
-                  if lib_commit == t0_sha:
-                      base_dir = run_dir
-                  else:
-                      base_dir = checker.find_t0_baseline_run(
-                          root, str(manifest.get("target_profile")), str(manifest.get("suite_id")), t0_sha
-                      )
-                      if base_dir is None:
-                          sys.exit(
-                              f"ERROR: missing T0 ({t0_sha[:12]}) baseline for "
-                              f"({manifest.get('target_profile')}, {manifest.get('suite_id')})"
-                          )
-                  waivers = []
-                  wfile = run_dir / "gate_waivers.yaml"
-                  if wfile.is_file():
-                      wdata = yaml.safe_load(wfile.read_text(encoding="utf-8")) or {}
-                      waivers.extend(str(x) for x in (wdata.get("allow_newly_skipped") or []))
-                  code, lines = checker.evaluate(
-                      gates_yaml,
-                      base_dir,
-                      run_dir,
-                      base_dir / "gates.json",
-                      run_dir / "gates.json",
-                      allow_newly_skipped=waivers,
-                      repo_root=root,
-                  )
-                  if code != 0:
-                      print(
-                          f"ERROR: check_t0_gates failed on {run_dir} (exit {code}):",
-                          file=sys.stderr,
-                      )
-                      for line in lines:
-                          print(f"  {line}", file=sys.stderr)
-                      sys.exit(code)
-                  validated_run_dirs.add(run_dir)
-                  print(f"T0 gates PASS: {run_dir}")
-              for page in pages:
-                  src = page_source(page)
-                  if src is None or src.resolve() not in validated_run_dirs:
-                      sys.exit(
-                          f"ERROR: published report page {page} has no gate-validated run directory under data/results/ (source={src})"
-                      )
-              subprocess.run(
-                  [sys.executable, "-m", "campaign_toolkit.check_generated", "--all"],
-                  check=True,
-              )
-              subprocess.run(["campaign-check-pin-recorded"], check=True)
-          else:
-              if pages:
+          trusted_policy_ref = None
+          trusted_main_ref = None
+          trusted_active_t0_ref = None
+          previous_tree_ref = None
+          if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+              import json, re
+
+              base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
+              if not base_ref:
+                  sys.exit("ERROR: GITHUB_BASE_REF missing on pull_request event")
+              ev_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+              pr_base_sha = ""
+              pr_head_sha = ""
+              if ev_path and pathlib.Path(ev_path).is_file():
+                  ev_obj = json.loads(pathlib.Path(ev_path).read_text(encoding="utf-8"))
+                  pr_obj = (ev_obj or {}).get("pull_request") or {}
+                  pr_base_sha = str(((pr_obj.get("base") or {}).get("sha")) or "").strip()
+                  pr_head_sha = str(((pr_obj.get("head") or {}).get("sha")) or "").strip()
+              if not (
+                  re.fullmatch(r"[0-9a-f]{40}", pr_base_sha)
+                  and re.fullmatch(r"[0-9a-f]{40}", pr_head_sha)
+              ):
                   sys.exit(
-                      f"ERROR: published report pages exist without raw evidence under data/results/: {[str(p) for p in pages]}"
+                      "ERROR: pull_request event missing 40-hex base.sha or head.sha in GITHUB_EVENT_PATH"
                   )
-              print("No recorded runs under data/results/ yet; verifying empty index and generated page checks.")
-              subprocess.run(
-                  [sys.executable, "-m", "campaign_toolkit.check_generated", "--all", "--no-index"],
-                  check=True,
+              trusted_policy_ref = pr_base_sha
+              trusted_main_ref = "refs/remotes/origin/main"
+              try:
+                  trusted_active_t0_ref = checker.select_pr_pinned_main_ref(
+                      root,
+                      base_ref=base_ref,
+                      pr_base_sha=pr_base_sha,
+                      pr_head_sha=pr_head_sha,
+                      trusted_main_ref=trusted_main_ref,
+                  )
+              except ValueError as exc:
+                  sys.exit(f"ERROR: {exc}")
+          elif os.environ.get("GITHUB_EVENT_NAME") == "push":
+              import json, re
+
+              ev_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+              if ev_path and pathlib.Path(ev_path).is_file():
+                  ev_obj = json.loads(pathlib.Path(ev_path).read_text(encoding="utf-8"))
+                  before_sha = str((ev_obj or {}).get("before") or "").strip()
+                  if re.fullmatch(r"[0-9a-f]{40}", before_sha) and before_sha != "0" * 40:
+                      previous_tree_ref = before_sha
+
+          try:
+              checker.validate_repository_evidence(
+                  root,
+                  root / "benchmarks" / "t0-gates.yaml",
+                  trusted_policy_ref=trusted_policy_ref,
+                  trusted_main_ref=trusted_main_ref,
+                  trusted_active_t0_ref=trusted_active_t0_ref,
+                  previous_tree_ref=previous_tree_ref,
+                  run_toolkit_checks=True,
               )
-              subprocess.run([sys.executable, "scripts/gen_index.py", "--write"], check=True)
-              subprocess.run(
-                  ["git", "diff", "--exit-code", "result/INDEX.md", "result/HISTORY.md"],
-                  check=True,
-              )
+          except ValueError as exc:
+              sys.exit(f"ERROR: {exc}")
           PY
 
   harness:
@@ -216,4 +194,86 @@ jobs:
               --csv "/tmp/verify-dist-rank9-t${ranks}.csv"
           done
 
-          python3 scripts/record_gates.py pencil-local --binary "$BIN_DIR/pbench-launch" --out /tmp/gates-local.json
+          python3 scripts/record_gates.py pencil-local --unpinned --binary "$BIN_DIR/pbench-launch" --out /tmp/gates-local-pinned.json
+
+          PINNED_REV="$(git -C extern/pencil-rs rev-parse HEAD)"
+          T0_EXACT="26c11b0275b19c76314bd4e845537907de28d997"
+          git clone -q --local extern/pencil-rs /tmp/pencil-t0-exact
+          git -C /tmp/pencil-t0-exact checkout -q "$T0_EXACT"
+          ./scripts/build_for_pencil_rev.sh /tmp/pencil-t0-exact /tmp/pbench-t0.env pbench-launch
+          T0_BIN="$(. /tmp/pbench-t0.env && printf '%s' "$BIN_DIR/pbench-launch")"
+
+          if [[ "$PINNED_REV" == "$T0_EXACT" ]]; then
+            cp /tmp/gates-local-pinned.json /tmp/gates-local-t0.json
+            git clone -q --local extern/pencil-rs /tmp/pencil-post-t0
+            git -C /tmp/pencil-post-t0 checkout -q -b ci-post-t0 "$T0_EXACT"
+            python3 - /tmp/pencil-post-t0/crates/pencil-fft/src/c2c_nd.rs <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          src = p.read_text(encoding="utf-8")
+          src = src.replace(
+              "    axes: Vec<AxisPlan<R>>,\n}",
+              "    axes: Vec<AxisPlan<R>>,\n    first_setup: [Option<Box<[usize; 4]>>; 2],\n}",
+              1,
+          )
+          src = src.replace(
+              "        Ok(Self {\n            shape: owned_shape,\n            total_len,\n            axes: axis_plans,\n        })",
+              "        Ok(Self {\n            shape: owned_shape,\n            total_len,\n            axes: axis_plans,\n            first_setup: [None, None],\n        })",
+              1,
+          )
+          src = src.replace(
+              "        for axis in &mut self.axes {",
+              "        let slot = &mut self.first_setup[usize::from(inverse)];\n"
+              "        if slot.is_none() {\n"
+              "            *slot = Some(Box::new([self.shape.len(), self.axes.len(), usize::from(inverse), 1]));\n"
+              "        }\n"
+              "        for axis in &mut self.axes {",
+              1,
+          )
+          assert "first_setup: [None, None]" in src, "failed to inject post-T0 ND setup allocation into c2c_nd.rs"
+          p.write_text(src, encoding="utf-8")
+          PY
+            git -C /tmp/pencil-post-t0 -c user.name=ci -c user.email=ci@invalid commit -q -am "test: exercise post-T0 ND setup allocation"
+            POST_T0_REV="$(git -C /tmp/pencil-post-t0 rev-parse HEAD)"
+            ./scripts/build_for_pencil_rev.sh /tmp/pencil-post-t0 /tmp/pbench-post.env pbench-launch
+            POST_BIN="$(. /tmp/pbench-post.env && printf '%s' "$BIN_DIR/pbench-launch")"
+            python3 scripts/record_gates.py pencil-local --unpinned --binary "$POST_BIN" --out /tmp/gates-local-cand.json
+            if STRICT_ERR="$(python3 scripts/verify_live_gates_pair.py --t0-local-gates /tmp/gates-local-cand.json --expected-t0-commit "$POST_T0_REV" 2>&1)"; then
+              echo "ERROR: strict T0 zero-alloc gate unexpectedly accepted synthetic post-T0 ND setup allocation" >&2
+              exit 1
+            fi
+            case "$STRICT_ERR" in
+              *"c2c_nd_inplace"*": local zero-allocation gate violated on fwd_first_by_rank="*) ;;
+              *)
+                echo "ERROR: strict T0 gate failed for unexpected reason: $STRICT_ERR" >&2
+                exit 1
+                ;;
+            esac
+            EXTRA_VERIFY_FLAGS=(--gates-yaml benchmarks/t0-gates.yaml)
+          else
+            cp /tmp/gates-local-pinned.json /tmp/gates-local-cand.json
+            python3 scripts/record_gates.py pencil-local --unpinned --binary "$T0_BIN" --out /tmp/gates-local-t0.json
+            POST_T0_REV="$PINNED_REV"
+            POST_BIN="$BIN_DIR/pbench-launch"
+            EXTRA_VERIFY_FLAGS=(--allow-cand-inplace-true --gates-yaml benchmarks/t0-gates.yaml)
+          fi
+
+          timeout 60s "$T0_BIN" gates --threads 4 --regime dist-3d \
+            --family dist_c2c_p2p,dist_c2c_inplace_p2p \
+            --n 32x32x32,64x64x64 --batch 1 --dtype f64 --rows rustfft \
+            --out /tmp/gates-dist-t0.json
+          timeout 60s "$POST_BIN" gates --threads 4 --regime dist-3d \
+            --family dist_c2c_p2p,dist_c2c_inplace_p2p \
+            --n 32x32x32,64x64x64 --batch 1 --dtype f64 --rows rustfft \
+            --out /tmp/gates-dist-post.json
+
+          python3 scripts/verify_live_gates_pair.py \
+            --local-suite-yaml benchmarks/suites/pencil-local.yaml \
+            --t0-local-gates /tmp/gates-local-t0.json \
+            --cand-local-gates /tmp/gates-local-cand.json \
+            --t0-dist-gates /tmp/gates-dist-t0.json \
+            --cand-dist-gates /tmp/gates-dist-post.json \
+            --expected-t0-commit "$T0_EXACT" \
+            --expected-cand-commit "$POST_T0_REV" \
+            --ranks 4 \
+            "${EXTRA_VERIFY_FLAGS[@]}"

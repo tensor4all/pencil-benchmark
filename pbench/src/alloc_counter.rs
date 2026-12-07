@@ -5,37 +5,97 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct CountingAlloc;
 
-static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
-static PEAK_LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+struct CounterState {
+    alloc_calls: AtomicUsize,
+    alloc_bytes: AtomicUsize,
+    live_bytes: AtomicUsize,
+    peak_live_bytes: AtomicUsize,
+}
+
+impl CounterState {
+    const fn new() -> Self {
+        Self {
+            alloc_calls: AtomicUsize::new(0),
+            alloc_bytes: AtomicUsize::new(0),
+            live_bytes: AtomicUsize::new(0),
+            peak_live_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    fn adjust_live_add(&self, bytes: usize) {
+        let prev = self.live_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let now = prev.saturating_add(bytes);
+        let mut peak = self.peak_live_bytes.load(Ordering::Relaxed);
+        while now > peak {
+            match self.peak_live_bytes.compare_exchange_weak(
+                peak,
+                now,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => peak = observed,
+            }
+        }
+    }
+
+    fn record_alloc(&self, bytes: usize) {
+        self.alloc_calls.fetch_add(1, Ordering::Relaxed);
+        self.alloc_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.adjust_live_add(bytes);
+    }
+
+    fn record_dealloc(&self, bytes: usize) {
+        let mut cur = self.live_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.live_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn record_realloc(&self, old_size: usize, new_size: usize) {
+        self.alloc_calls.fetch_add(1, Ordering::Relaxed);
+        self.alloc_bytes.fetch_add(new_size, Ordering::Relaxed);
+        if new_size >= old_size {
+            self.adjust_live_add(new_size - old_size);
+        } else {
+            self.record_dealloc(old_size - new_size);
+        }
+    }
+
+    fn snapshot(&self) -> AllocSnapshot {
+        AllocSnapshot {
+            alloc_calls: self.alloc_calls.load(Ordering::Relaxed),
+            alloc_bytes: self.alloc_bytes.load(Ordering::Relaxed),
+            live_bytes: self.live_bytes.load(Ordering::Relaxed),
+            peak_live_bytes: self.peak_live_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset_window(&self) -> AllocSnapshot {
+        let live = self.live_bytes.load(Ordering::Relaxed);
+        self.peak_live_bytes.store(live, Ordering::Relaxed);
+        AllocSnapshot {
+            alloc_calls: self.alloc_calls.load(Ordering::Relaxed),
+            alloc_bytes: self.alloc_bytes.load(Ordering::Relaxed),
+            live_bytes: live,
+            peak_live_bytes: live,
+        }
+    }
+}
+
+static GLOBAL_STATE: CounterState = CounterState::new();
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
-
-fn record_add(bytes: usize) {
-    ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-    let prev = LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed);
-    let now = prev.saturating_add(bytes);
-    let mut peak = PEAK_LIVE_BYTES.load(Ordering::Relaxed);
-    while now > peak {
-        match PEAK_LIVE_BYTES.compare_exchange_weak(peak, now, Ordering::Relaxed, Ordering::Relaxed)
-        {
-            Ok(_) => break,
-            Err(observed) => peak = observed,
-        }
-    }
-}
-
-fn record_sub(bytes: usize) {
-    let mut cur = LIVE_BYTES.load(Ordering::Relaxed);
-    loop {
-        let next = cur.saturating_sub(bytes);
-        match LIVE_BYTES.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(observed) => cur = observed,
-        }
-    }
-}
 
 // SAFETY: delegates directly to `std::alloc::System`, updating atomic counters only after
 // successful allocations and before/after reallocations.
@@ -44,7 +104,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         // SAFETY: `layout` validity is guaranteed by the caller of `GlobalAlloc::alloc`.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
-            record_add(layout.size());
+            GLOBAL_STATE.record_alloc(layout.size());
         }
         ptr
     }
@@ -53,13 +113,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
         // SAFETY: `layout` validity is guaranteed by the caller of `GlobalAlloc::alloc_zeroed`.
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
-            record_add(layout.size());
+            GLOBAL_STATE.record_alloc(layout.size());
         }
         ptr
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        record_sub(layout.size());
+        GLOBAL_STATE.record_dealloc(layout.size());
         // SAFETY: `ptr` and `layout` come from a prior allocation on `System`.
         unsafe { System.dealloc(ptr, layout) };
     }
@@ -68,12 +128,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         // SAFETY: `ptr`, `layout`, and `new_size` satisfy `GlobalAlloc::realloc` preconditions.
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
-            if new_size >= layout.size() {
-                record_add(new_size - layout.size());
-            } else {
-                ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-                record_sub(layout.size() - new_size);
-            }
+            GLOBAL_STATE.record_realloc(layout.size(), new_size);
         }
         new_ptr
     }
@@ -82,27 +137,18 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocSnapshot {
     pub alloc_calls: usize,
+    pub alloc_bytes: usize,
     pub live_bytes: usize,
     pub peak_live_bytes: usize,
 }
 
 pub fn snapshot() -> AllocSnapshot {
-    AllocSnapshot {
-        alloc_calls: ALLOC_CALLS.load(Ordering::Relaxed),
-        live_bytes: LIVE_BYTES.load(Ordering::Relaxed),
-        peak_live_bytes: PEAK_LIVE_BYTES.load(Ordering::Relaxed),
-    }
+    GLOBAL_STATE.snapshot()
 }
 
 /// Resets the high-water mark to current `live_bytes` before measuring a window's peak footprint.
 pub fn reset_window() -> AllocSnapshot {
-    let live = LIVE_BYTES.load(Ordering::Relaxed);
-    PEAK_LIVE_BYTES.store(live, Ordering::Relaxed);
-    AllocSnapshot {
-        alloc_calls: ALLOC_CALLS.load(Ordering::Relaxed),
-        live_bytes: live,
-        peak_live_bytes: live,
-    }
+    GLOBAL_STATE.reset_window()
 }
 
 #[cfg(test)]
@@ -115,9 +161,38 @@ mod tests {
         let buf = std::hint::black_box(vec![0_u8; 1 << 20]);
         let mid = snapshot();
         assert!(mid.alloc_calls > base.alloc_calls);
+        assert!(mid.alloc_bytes >= base.alloc_bytes + (1 << 20));
         assert!(mid.peak_live_bytes >= base.live_bytes + (512 << 10));
         drop(buf);
         let end = snapshot();
+        assert!(end.alloc_bytes >= mid.alloc_bytes);
         assert!(end.peak_live_bytes >= mid.peak_live_bytes);
+    }
+
+    #[test]
+    fn realloc_records_full_requested_new_size_on_grow_and_shrink() {
+        let state = CounterState::new();
+        state.record_alloc(1024);
+        let s0 = state.snapshot();
+        assert_eq!(s0.alloc_calls, 1);
+        assert_eq!(s0.alloc_bytes, 1024);
+        assert_eq!(s0.live_bytes, 1024);
+
+        state.record_realloc(1024, 1088);
+        let s1 = state.snapshot();
+        assert_eq!(s1.alloc_calls - s0.alloc_calls, 1);
+        assert_eq!(s1.alloc_bytes - s0.alloc_bytes, 1088);
+        assert_eq!(s1.live_bytes, 1088);
+        assert_eq!(s1.peak_live_bytes, 1088);
+
+        state.record_realloc(1088, 960);
+        let s2 = state.snapshot();
+        assert_eq!(s2.alloc_calls - s1.alloc_calls, 1);
+        assert_eq!(s2.alloc_bytes - s1.alloc_bytes, 960);
+        assert_eq!(s2.live_bytes, 960);
+        assert_eq!(s2.peak_live_bytes, 1088);
+
+        state.record_dealloc(960);
+        assert_eq!(state.snapshot().live_bytes, 0);
     }
 }

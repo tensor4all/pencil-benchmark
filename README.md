@@ -22,9 +22,9 @@ Install the Python dependencies, fetch the pinned `pencil-rs` commit from `pins/
 
 ```sh
 python -m pip install -r requirements.txt
+./scripts/setup_extern_deps.sh
 python -m campaign_toolkit.declarations
 python -m unittest discover -s tests -v
-./scripts/setup_extern_deps.sh
 cargo fmt --all -- --check
 cargo clippy --workspace --profile ci --all-targets --locked -- -D warnings
 cargo test --workspace --profile ci --locked
@@ -42,22 +42,39 @@ taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-local
 taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-distributed
 ```
 
-To inspect raw timing and gate outputs before publishing reports, pass `--no-publish` and run each stage explicitly:
+To inspect raw timing and gate outputs before publishing reports, pass `--no-publish` and run `record_run.py --no-publish` -> `record_gates.py --run-dir` -> `check_t0_gates.py` per suite (`record_gates.py --run-dir` automatically snapshots and archives the isolated per-pairing `pbench-launch` recorded in `<run-dir>/run.yaml` `binary.path`). Run `publish_report.py` and `gen_index.py` only when publishing the revision named in `pins/pencil-rs.rev`; for a 72-hour `T0` baseline refresh after `pins/pencil-rs.rev` has moved to an adopted candidate, pass `--checkout <t0-pencil-rs-checkout>` to `scripts/record_run.py` — or in the manual `--no-publish` flow, stop after `check_t0_gates.py --baseline-run` and register `T0` with `scripts/pin_active_t0.py` without overwriting `result/`:
 
 ```sh
+# Suite 1 (pencil-local): record timing -> collect & archive gates -> evaluate T0 gates
 taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-local --no-publish
-taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-distributed --no-publish
-source /tmp/pbench-build.env
-python scripts/record_gates.py pencil-local --binary "$BIN_DIR/pbench-launch" --run-dir <local-run-dir>
-python scripts/record_gates.py pencil-distributed --binary "$BIN_DIR/pbench-launch" --run-dir <dist-run-dir>
+python scripts/record_gates.py pencil-local --run-dir <local-run-dir>
+# Use --baseline-run <local-run-dir> when recording T0, or --candidate-run <local-run-dir> for non-T0 candidates:
 python scripts/check_t0_gates.py --baseline-run <local-run-dir>
+
+# Suite 2 (pencil-distributed): record timing -> collect & archive gates -> evaluate T0 gates
+taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-distributed --no-publish
+python scripts/record_gates.py pencil-distributed --run-dir <dist-run-dir>
+# Use --baseline-run <dist-run-dir> when recording T0, or --candidate-run <dist-run-dir> for non-T0 candidates:
 python scripts/check_t0_gates.py --baseline-run <dist-run-dir>
+
+# Only when publishing the revision currently tracked in pins/pencil-rs.rev:
 python scripts/publish_report.py <local-run-dir>
 python scripts/publish_report.py <dist-run-dir>
 python scripts/gen_index.py --write
+
+# If a manual --no-publish candidate run is noisy (exit 2 INCONCLUSIVE) or fails gates,
+# record its disqualification in premeasurement-pairings.jsonl and remove the run directory
+# before repeating the full suite run:
+python scripts/record_run.py --disqualify-run <candidate-run-dir> --reason inconclusive_noise
 ```
 
 ## Evaluating a candidate against T0
+
+Register a recorded `T0` baseline directory in `benchmarks/t0-gates.yaml` (`active_t0_baselines`) on `main` before measuring any non-`T0` candidate:
+
+```sh
+python scripts/pin_active_t0.py <t0-run-dir>
+```
 
 Compare a candidate run directory against the `T0` (`26c11b0275b19c76314bd4e845537907de28d997`) baseline run directory:
 
@@ -68,7 +85,9 @@ python scripts/check_t0_gates.py \
 	--candidate-run <candidate-run-dir>
 ```
 
-`scripts/check_t0_gates.py` exits with `0` when all gates hold, `1` when validation or a regression gate fails, and `2` (`VERDICT: INCONCLUSIVE`) when any cell in either run exceeds the 5% relative half-IQR noise ceiling.
+`scripts/check_t0_gates.py` exits with `0` (`VERDICT: PASS`) when all gates hold, `1` (`VERDICT: FAIL`) when validation or a regression gate fails, `2` (`VERDICT: INCONCLUSIVE`) when any cell in either run exceeds the 5% noise ceiling (the relative half-IQR of a sample set, or the half-range of the set medians over their median) or a gate guard log records a busy-after-run attempt, and `3` (`VERDICT: ERROR`) when a transient checker host/filesystem error (such as `ENOSPC` in temporary CSV staging, `EMFILE`, `ENOMEM`, or `EIO`) prevents gate evaluation. On exit `3`, `scripts/record_run.py` preserves the recorded run directory on disk without disqualifying it: do not run `--disqualify-run`; resolve the host condition and re-run `scripts/check_t0_gates.py` (then `scripts/publish_report.py` once gates pass). Exit `3` exists only for the checker, which reads committed evidence and can be re-run safely.
+
+Gate collection is never retried on the same run: a failed `scripts/record_gates.py`, transient host errors such as `ENOSPC` included, is a gate failure, because re-running it could hide guard evidence such as a busy-after-run attempt. In the automatic flow `scripts/record_run.py` disqualifies the candidate run; if gate WAL recovery shows that `gates.json` was committed before the failure, it proceeds to `scripts/check_t0_gates.py` instead. If no `gates.json` was committed, an operator interrupt (exit `130`/`143`), a signal kill (for example the OOM killer), or a gate WAL that cannot be recovered keeps the candidate run on disk for inspection only. In the manual `--no-publish` flow nothing is quarantined automatically: after a failed `record_gates.py --run-dir`, run `scripts/check_t0_gates.py` on the run only if `gates.json` exists, and run `python scripts/record_run.py --disqualify-run <candidate-run-dir> --reason <reason>` if there is no `gates.json` or the checker reports an uncommitted gate WAL. Do not follow that diagnostic's hint to recover with `record_gates.py`, because recovery is followed by a fresh gate collection. A T0 baseline run is never quarantined automatically; record a fresh baseline instead of re-running gate collection on it.
 
 ## License
 

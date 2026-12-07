@@ -77,6 +77,52 @@ fn measure_local<P>(
     mode: Mode,
     build_fwd: impl Fn() -> Result<P, String>,
     build_inv: impl Fn() -> Result<P, String>,
+    step_fwd: impl FnMut(&mut P) -> Result<(), String>,
+    verify_fwd: impl FnOnce(&P) -> Result<(), String>,
+    step_inv: impl FnMut(&mut P) -> Result<(), String>,
+    verify_roundtrip: impl FnOnce(&P) -> Result<(), String>,
+) -> Result<CellOutcome, String> {
+    measure_local_impl(
+        (mode, true),
+        build_fwd,
+        build_inv,
+        step_fwd,
+        verify_fwd,
+        step_inv,
+        verify_roundtrip,
+    )
+}
+
+const T0_BASELINE_REV: &str = "26c11b0275b19c76314bd4e845537907de28d997";
+
+fn is_t0_library_rev() -> bool {
+    option_env!("PBENCH_PENCIL_REV") == Some(T0_BASELINE_REV)
+}
+
+fn measure_local_nd<P>(
+    mode: Mode,
+    build_fwd: impl Fn() -> Result<P, String>,
+    build_inv: impl Fn() -> Result<P, String>,
+    step_fwd: impl FnMut(&mut P) -> Result<(), String>,
+    verify_fwd: impl FnOnce(&P) -> Result<(), String>,
+    step_inv: impl FnMut(&mut P) -> Result<(), String>,
+    verify_roundtrip: impl FnOnce(&P) -> Result<(), String>,
+) -> Result<CellOutcome, String> {
+    measure_local_impl(
+        (mode, is_t0_library_rev()),
+        build_fwd,
+        build_inv,
+        step_fwd,
+        verify_fwd,
+        step_inv,
+        verify_roundtrip,
+    )
+}
+
+fn measure_local_impl<P>(
+    (mode, require_zero_steady_in_verify): (Mode, bool),
+    build_fwd: impl Fn() -> Result<P, String>,
+    build_inv: impl Fn() -> Result<P, String>,
     mut step_fwd: impl FnMut(&mut P) -> Result<(), String>,
     verify_fwd: impl FnOnce(&P) -> Result<(), String>,
     mut step_inv: impl FnMut(&mut P) -> Result<(), String>,
@@ -119,37 +165,63 @@ fn measure_local<P>(
             step_inv(&mut st_inv)?;
             let post_i1 = alloc_counter::snapshot();
 
+            let pre_pif1 = alloc_counter::snapshot();
             step_fwd(&mut st_inv)?;
+            let post_pif1 = alloc_counter::snapshot();
 
             let pre_i2 = alloc_counter::snapshot();
             step_inv(&mut st_inv)?;
             let post_i2 = alloc_counter::snapshot();
-            let peak_win2 = post_i2.peak_live_bytes.saturating_sub(win2_base.live_bytes);
+
+            let pre_pif2 = alloc_counter::snapshot();
+            step_fwd(&mut st_inv)?;
+            let post_pif2 = alloc_counter::snapshot();
+            let peak_win2 = post_pif2
+                .peak_live_bytes
+                .saturating_sub(win2_base.live_bytes);
             drop(st_inv);
 
             let f1 = post_f1.alloc_calls.saturating_sub(pre_f1.alloc_calls);
             let f2 = post_f2.alloc_calls.saturating_sub(pre_f2.alloc_calls);
             let pfi1 = post_pfi1.alloc_calls.saturating_sub(pre_pfi1.alloc_calls);
-            let i2_w1 = post_win1.alloc_calls.saturating_sub(pre_i2_w1.alloc_calls);
+            let pfi2 = post_win1.alloc_calls.saturating_sub(pre_i2_w1.alloc_calls);
             let i1 = post_i1.alloc_calls.saturating_sub(pre_i1.alloc_calls);
-            let i2 = post_i2
-                .alloc_calls
-                .saturating_sub(pre_i2.alloc_calls)
-                .max(i2_w1);
+            let pif1 = post_pif1.alloc_calls.saturating_sub(pre_pif1.alloc_calls);
+            let i2 = post_i2.alloc_calls.saturating_sub(pre_i2.alloc_calls);
+            let pif2 = post_pif2.alloc_calls.saturating_sub(pre_pif2.alloc_calls);
+            let fb1 = post_f1.alloc_bytes.saturating_sub(pre_f1.alloc_bytes);
+            let fb2 = post_f2.alloc_bytes.saturating_sub(pre_f2.alloc_bytes);
+            let pfib1 = post_pfi1.alloc_bytes.saturating_sub(pre_pfi1.alloc_bytes);
+            let pfib2 = post_win1.alloc_bytes.saturating_sub(pre_i2_w1.alloc_bytes);
+            let ib1 = post_i1.alloc_bytes.saturating_sub(pre_i1.alloc_bytes);
+            let pifb1 = post_pif1.alloc_bytes.saturating_sub(pre_pif1.alloc_bytes);
+            let ib2 = post_i2.alloc_bytes.saturating_sub(pre_i2.alloc_bytes);
+            let pifb2 = post_pif2.alloc_bytes.saturating_sub(pre_pif2.alloc_bytes);
 
-            Ok(CellOutcome::Gates(GateMetrics {
+            Ok(CellOutcome::Gates(Box::new(GateMetrics {
                 plan_ms,
                 first_exec_ms,
                 fwd_first_by_rank: vec![f1],
                 fwd_steady_by_rank: vec![f2],
                 post_fwd_inv_first_by_rank: vec![pfi1],
+                post_fwd_inv_steady_by_rank: vec![pfi2],
                 inv_first_independent: true,
                 inv_first_by_rank: Some(vec![i1]),
+                post_inv_fwd_first_by_rank: Some(vec![pif1]),
                 inv_steady_by_rank: vec![i2],
+                post_inv_fwd_steady_by_rank: Some(vec![pif2]),
+                fwd_first_bytes_by_rank: vec![fb1],
+                fwd_steady_bytes_by_rank: vec![fb2],
+                post_fwd_inv_first_bytes_by_rank: vec![pfib1],
+                post_fwd_inv_steady_bytes_by_rank: vec![pfib2],
+                inv_first_bytes_by_rank: Some(vec![ib1]),
+                post_inv_fwd_first_bytes_by_rank: Some(vec![pifb1]),
+                inv_steady_bytes_by_rank: vec![ib2],
+                post_inv_fwd_steady_bytes_by_rank: Some(vec![pifb2]),
                 transport_fwd_by_rank: vec![0],
                 transport_inv_by_rank: vec![0],
                 max_rank_peak_live_bytes: peak_win1.max(peak_win2),
-            }))
+            })))
         }
         Mode::Verify => {
             let mut st = build_fwd()?;
@@ -162,13 +234,34 @@ fn measure_local<P>(
             step_inv(&mut st)?;
             let after = alloc_counter::snapshot();
             let allocs = after.alloc_calls.saturating_sub(before.alloc_calls);
-            if allocs != 0 {
+            let alloc_bytes = after.alloc_bytes.saturating_sub(before.alloc_bytes);
+            verify_roundtrip(&st)?;
+            drop(st);
+
+            let mut st_inv = build_inv()?;
+            step_inv(&mut st_inv)?;
+            step_fwd(&mut st_inv)?;
+            let before_inv = alloc_counter::snapshot();
+            step_inv(&mut st_inv)?;
+            step_fwd(&mut st_inv)?;
+            let after_inv = alloc_counter::snapshot();
+            let inv_allocs = after_inv.alloc_calls.saturating_sub(before_inv.alloc_calls);
+            let inv_alloc_bytes = after_inv.alloc_bytes.saturating_sub(before_inv.alloc_bytes);
+            drop(st_inv);
+
+            if require_zero_steady_in_verify
+                && (allocs != 0 || alloc_bytes != 0 || inv_allocs != 0 || inv_alloc_bytes != 0)
+            {
                 return Err(format!(
-                    "expected 0 steady-state Rust heap allocations, observed {allocs}"
+                    "expected 0 steady-state Rust heap allocations, observed fwd-first={allocs} ({alloc_bytes} B), inv-first={inv_allocs} ({inv_alloc_bytes} B)"
                 ));
             }
-            verify_roundtrip(&st)?;
-            Ok(CellOutcome::Verified)
+            Ok(CellOutcome::Verified {
+                steady_allocs: Some(allocs),
+                steady_alloc_bytes: Some(alloc_bytes),
+                inv_steady_allocs: Some(inv_allocs),
+                inv_steady_alloc_bytes: Some(inv_alloc_bytes),
+            })
         }
         Mode::Run { prime_ms, reps } => {
             let mut st = build_fwd()?;
@@ -731,7 +824,7 @@ fn eval_c2c_nd_inplace<R: BenchScalar + FftReal>(
         Ok(State { plan, buf })
     };
 
-    measure_local(
+    measure_local_nd(
         mode,
         build,
         build,

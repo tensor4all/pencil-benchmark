@@ -5,22 +5,52 @@ schema_version: 1
 baseline_tag: T0
 baseline_commit: 26c11b0275b19c76314bd4e845537907de28d997
 
+# Required map of {suite_id: [64-hex-sha256, ...]} pinning the exact approved suite YAML digests.
+# Working-tree edits to benchmarks/suites/ are NOT auto-approved; pull_request CI loads this file
+# from origin/${GITHUB_BASE_REF} so a candidate branch cannot self-approve a modified suite.
+approved_suite_sha256:
+  pencil-local:
+    - e03602905928408c5fec4c1ee76d2dee335a748d79c1cd7413084d4387cc540e
+  pencil-distributed:
+    - af344b45843f6f6559155133ee933935706e1ad109b3866579f7049cbb3d3c65
+
+# Pre-committed active T0 baseline map {profile: {suite_id: {run: <dir>, evidence_sha256: <64-hex>}}}.
+# Populated on main by the T0 baseline PR before any non-T0 candidate is measured. On candidate
+# pull requests, CI loads this mapping from origin/${GITHUB_BASE_REF} so a candidate submission
+# cannot choose, bundle, or swap its paired T0 baseline after measurement.
+active_t0_baselines: {}
+
 noise_disqualification:
   # Relative half-IQR = (Q3 - Q1) / (2 * median) over chronological samples_ms,
-  # plus half-range across process-set medians / (2 * median_of_medians).
-  # If ANY timed cell in either baseline or candidate exceeds this ceiling, the ENTIRE
-  # paired comparison run is marked INCONCLUSIVE (exit code 2); never cherry-pick cells.
+  # plus half-range across process-set medians / (2 * median_of_medians), plus zero
+  # post-run pinned.sh idle-gate retries ("busy after run ... discarding it") across all
+  # verify, timed, and gate .guard logs. If ANY timed cell or guard log in either baseline
+  # or candidate violates this gate, the ENTIRE paired comparison run is marked
+  # INCONCLUSIVE (exit code 2); never cherry-pick cells or selectively retry one set.
   metric: relative_half_iqr
   max_relative_half_iqr: 0.05
   min_samples_per_process: 7
   min_process_sets: 2
+  disqualify_on_post_run_busy_retry: true
 
 thresholds:
-  # Local plans (local-1d, local-1d-len1, local-3d): both independent forward-first and
-  # independent inverse-first fresh plans must perform 0 first-call and 0 steady-state
-  # Rust heap allocations per execution (counted via GlobalAlloc).
+  # Minimum untimed priming budget enforced from trusted gate configuration.
+  min_untimed_priming_ms: 250
+  # Paired T0 baseline and candidate runs must be recorded within this window on the
+  # same host/toolchain/runtime state so thermal or system drift does not skew ratios.
+  max_paired_baseline_age_hours: 72
+  # Local 1D plans and LocalTransposePlan (local-1d, local-1d-len1, local_transpose):
+  # independent forward-first, post-forward inverse, and independent inverse-first fresh
+  # plans must perform 0 first-call and 0 steady-state Rust heap allocations.
+  # At T0, c2c_nd_inplace also satisfies 0 first-call and 0 steady-state allocations;
+  # for post-T0 candidates (tenferro-rs#2985 fftn_in_place / ifftn_in_place), c2c_nd_inplace
+  # permits constant-size non-shape-scaling allocations and requires 0 steady-state
+  # shape-scaling growth between 32x32x32 and 64x64x64.
   max_local_plan_first_allocs: 0
   max_local_plan_steady_allocs: 0
+  local_nd_candidate_families:
+    - c2c_nd_inplace
+  max_local_nd_candidate_shape_scaling_allocs: 0
   # Distributed plans (E0..E2) warm internal local-stage plans and pool scratch during plan
   # construction, so independent forward-first and independent inverse-first fresh plans add
   # 0 first-call warmup allocations above steady-state transport/collective allocations,
@@ -29,6 +59,14 @@ thresholds:
   max_distributed_first_call_warmup_allocs: 0
   max_distributed_shape_scaling_allocs: 0
   allow_distributed_steady_alloc_increase: false
+  # Mapping {distributed_inplace_family: {exempt_historical_runs: [{run: "<profile>/<suite>/<run>",
+  # library_commit: "<40-hex>", gates_sha256: "<64-hex>"}, ...]}} for distributed *_inplace_*
+  # families that have migrated from T0's stateful *InPlaceArray (Arc::ptr_eq(&array.core, &self.core)
+  # + Input-only initial state) to ManyPencilArray and therefore MUST emit inv_first_independent=true
+  # on all new candidates while keeping specific already-committed pre-migration post-T0 runs
+  # (e.g. D1/D2) valid via exempt_historical_runs.
+  # Empty at T0/D1/D2; populated in E0 (R2R/DHT) and E1 (C2C and mixed C2C+R2R).
+  distributed_inplace_independent_inv_first: {}
   # Max across MPI ranks of per-rank peak Rust-owned live bytes over
   # plan + workspace + steady-state execution window vs T0 (+2%).
   max_peak_rust_live_bytes_ratio: 1.02

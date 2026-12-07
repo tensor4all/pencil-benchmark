@@ -754,39 +754,67 @@ fn dist_measure_oop<P, V>(
             step_inv(&mut st_inv)?;
             let post_i1 = alloc_counter::snapshot();
 
+            world.barrier();
+            let pre_pif1 = alloc_counter::snapshot();
             step_fwd(&mut st_inv)?;
+            let post_pif1 = alloc_counter::snapshot();
 
             world.barrier();
             let pre_i2 = alloc_counter::snapshot();
             step_inv(&mut st_inv)?;
             let post_i2 = alloc_counter::snapshot();
-            let peak_win2 = post_i2.peak_live_bytes.saturating_sub(win2_base.live_bytes) as u64;
+
+            world.barrier();
+            let pre_pif2 = alloc_counter::snapshot();
+            step_fwd(&mut st_inv)?;
+            let post_pif2 = alloc_counter::snapshot();
+            let peak_win2 = post_pif2
+                .peak_live_bytes
+                .saturating_sub(win2_base.live_bytes) as u64;
             drop(st_inv);
 
             let f1 = post_f1.alloc_calls.saturating_sub(pre_f1.alloc_calls) as u64;
             let f2 = post_f2.alloc_calls.saturating_sub(pre_f2.alloc_calls) as u64;
             let pfi1 = post_pfi1.alloc_calls.saturating_sub(pre_pfi1.alloc_calls) as u64;
-            let i2_w1 = post_win1.alloc_calls.saturating_sub(pre_i2_w1.alloc_calls) as u64;
+            let pfi2 = post_win1.alloc_calls.saturating_sub(pre_i2_w1.alloc_calls) as u64;
             let i1 = post_i1.alloc_calls.saturating_sub(pre_i1.alloc_calls) as u64;
-            let i2 = post_i2
-                .alloc_calls
-                .saturating_sub(pre_i2.alloc_calls)
-                .max(i2_w1 as usize) as u64;
+            let pif1 = post_pif1.alloc_calls.saturating_sub(pre_pif1.alloc_calls) as u64;
+            let i2 = post_i2.alloc_calls.saturating_sub(pre_i2.alloc_calls) as u64;
+            let pif2 = post_pif2.alloc_calls.saturating_sub(pre_pif2.alloc_calls) as u64;
+            let fb1 = post_f1.alloc_bytes.saturating_sub(pre_f1.alloc_bytes) as u64;
+            let fb2 = post_f2.alloc_bytes.saturating_sub(pre_f2.alloc_bytes) as u64;
+            let pfib1 = post_pfi1.alloc_bytes.saturating_sub(pre_pfi1.alloc_bytes) as u64;
+            let pfib2 = post_win1.alloc_bytes.saturating_sub(pre_i2_w1.alloc_bytes) as u64;
+            let ib1 = post_i1.alloc_bytes.saturating_sub(pre_i1.alloc_bytes) as u64;
+            let pifb1 = post_pif1.alloc_bytes.saturating_sub(pre_pif1.alloc_bytes) as u64;
+            let ib2 = post_i2.alloc_bytes.saturating_sub(pre_i2.alloc_bytes) as u64;
+            let pifb2 = post_pif2.alloc_bytes.saturating_sub(pre_pif2.alloc_bytes) as u64;
             let local_peak = peak_win1.max(peak_win2);
 
-            Ok(CellOutcome::Gates(GateMetrics {
+            Ok(CellOutcome::Gates(Box::new(GateMetrics {
                 plan_ms,
                 first_exec_ms,
                 fwd_first_by_rank: gather_ranks_u64(world, f1),
                 fwd_steady_by_rank: gather_ranks_u64(world, f2),
                 post_fwd_inv_first_by_rank: gather_ranks_u64(world, pfi1),
+                post_fwd_inv_steady_by_rank: gather_ranks_u64(world, pfi2),
                 inv_first_independent: true,
                 inv_first_by_rank: Some(gather_ranks_u64(world, i1)),
+                post_inv_fwd_first_by_rank: Some(gather_ranks_u64(world, pif1)),
                 inv_steady_by_rank: gather_ranks_u64(world, i2),
+                post_inv_fwd_steady_by_rank: Some(gather_ranks_u64(world, pif2)),
+                fwd_first_bytes_by_rank: gather_ranks_u64(world, fb1),
+                fwd_steady_bytes_by_rank: gather_ranks_u64(world, fb2),
+                post_fwd_inv_first_bytes_by_rank: gather_ranks_u64(world, pfib1),
+                post_fwd_inv_steady_bytes_by_rank: gather_ranks_u64(world, pfib2),
+                inv_first_bytes_by_rank: Some(gather_ranks_u64(world, ib1)),
+                post_inv_fwd_first_bytes_by_rank: Some(gather_ranks_u64(world, pifb1)),
+                inv_steady_bytes_by_rank: gather_ranks_u64(world, ib2),
+                post_inv_fwd_steady_bytes_by_rank: Some(gather_ranks_u64(world, pifb2)),
                 transport_fwd_by_rank: Vec::new(),
                 transport_inv_by_rank: Vec::new(),
                 max_rank_peak_live_bytes: allreduce_max_u64(world, local_peak) as usize,
-            }))
+            })))
         }
         Mode::Verify => {
             let mut st = build(false)?;
@@ -797,7 +825,12 @@ fn dist_measure_oop<P, V>(
             step_fwd(&mut st)?;
             step_inv(&mut st)?;
             verify_roundtrip(world, &st)?;
-            Ok(CellOutcome::Verified)
+            Ok(CellOutcome::Verified {
+                steady_allocs: None,
+                steady_alloc_bytes: None,
+                inv_steady_allocs: None,
+                inv_steady_alloc_bytes: None,
+            })
         }
         Mode::Run { prime_ms, reps } => {
             let mut st = build(false)?;
@@ -854,20 +887,35 @@ fn dist_measure_inplace<P, V>(
             let f2 = post_f2.alloc_calls.saturating_sub(pre_f2.alloc_calls) as u64;
             let i1 = post_i1.alloc_calls.saturating_sub(pre_i1.alloc_calls) as u64;
             let i2 = post_i2.alloc_calls.saturating_sub(pre_i2.alloc_calls) as u64;
+            let fb1 = post_f1.alloc_bytes.saturating_sub(pre_f1.alloc_bytes) as u64;
+            let fb2 = post_f2.alloc_bytes.saturating_sub(pre_f2.alloc_bytes) as u64;
+            let ib1 = post_i1.alloc_bytes.saturating_sub(pre_i1.alloc_bytes) as u64;
+            let ib2 = post_i2.alloc_bytes.saturating_sub(pre_i2.alloc_bytes) as u64;
 
-            Ok(CellOutcome::Gates(GateMetrics {
+            Ok(CellOutcome::Gates(Box::new(GateMetrics {
                 plan_ms,
                 first_exec_ms,
                 fwd_first_by_rank: gather_ranks_u64(world, f1),
                 fwd_steady_by_rank: gather_ranks_u64(world, f2),
                 post_fwd_inv_first_by_rank: gather_ranks_u64(world, i1),
+                post_fwd_inv_steady_by_rank: gather_ranks_u64(world, i2),
                 inv_first_independent: false,
                 inv_first_by_rank: None,
+                post_inv_fwd_first_by_rank: None,
                 inv_steady_by_rank: gather_ranks_u64(world, i2),
+                post_inv_fwd_steady_by_rank: None,
+                fwd_first_bytes_by_rank: gather_ranks_u64(world, fb1),
+                fwd_steady_bytes_by_rank: gather_ranks_u64(world, fb2),
+                post_fwd_inv_first_bytes_by_rank: gather_ranks_u64(world, ib1),
+                post_fwd_inv_steady_bytes_by_rank: gather_ranks_u64(world, ib2),
+                inv_first_bytes_by_rank: None,
+                post_inv_fwd_first_bytes_by_rank: None,
+                inv_steady_bytes_by_rank: gather_ranks_u64(world, ib2),
+                post_inv_fwd_steady_bytes_by_rank: None,
                 transport_fwd_by_rank: Vec::new(),
                 transport_inv_by_rank: Vec::new(),
                 max_rank_peak_live_bytes: allreduce_max_u64(world, local_peak_delta) as usize,
-            }))
+            })))
         }
         Mode::Verify => {
             let mut st = build()?;
@@ -878,7 +926,12 @@ fn dist_measure_inplace<P, V>(
             step_fwd(&mut st)?;
             step_inv(&mut st)?;
             verify_roundtrip(world, &st)?;
-            Ok(CellOutcome::Verified)
+            Ok(CellOutcome::Verified {
+                steady_allocs: None,
+                steady_alloc_bytes: None,
+                inv_steady_allocs: None,
+                inv_steady_alloc_bytes: None,
+            })
         }
         Mode::Run { prime_ms, reps } => {
             let mut st = build()?;

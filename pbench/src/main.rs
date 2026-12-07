@@ -41,19 +41,35 @@ pub struct GateMetrics {
     pub fwd_first_by_rank: Vec<usize>,
     pub fwd_steady_by_rank: Vec<usize>,
     pub post_fwd_inv_first_by_rank: Vec<usize>,
+    pub post_fwd_inv_steady_by_rank: Vec<usize>,
     pub inv_first_independent: bool,
     pub inv_first_by_rank: Option<Vec<usize>>,
+    pub post_inv_fwd_first_by_rank: Option<Vec<usize>>,
     pub inv_steady_by_rank: Vec<usize>,
+    pub post_inv_fwd_steady_by_rank: Option<Vec<usize>>,
+    pub fwd_first_bytes_by_rank: Vec<usize>,
+    pub fwd_steady_bytes_by_rank: Vec<usize>,
+    pub post_fwd_inv_first_bytes_by_rank: Vec<usize>,
+    pub post_fwd_inv_steady_bytes_by_rank: Vec<usize>,
+    pub inv_first_bytes_by_rank: Option<Vec<usize>>,
+    pub post_inv_fwd_first_bytes_by_rank: Option<Vec<usize>>,
+    pub inv_steady_bytes_by_rank: Vec<usize>,
+    pub post_inv_fwd_steady_bytes_by_rank: Option<Vec<usize>>,
     pub transport_fwd_by_rank: Vec<usize>,
     pub transport_inv_by_rank: Vec<usize>,
     pub max_rank_peak_live_bytes: usize,
 }
 
 pub enum CellOutcome {
-    Verified,
+    Verified {
+        steady_allocs: Option<usize>,
+        steady_alloc_bytes: Option<usize>,
+        inv_steady_allocs: Option<usize>,
+        inv_steady_alloc_bytes: Option<usize>,
+    },
     Skipped(String),
     Timed(Vec<f64>),
-    Gates(GateMetrics),
+    Gates(Box<GateMetrics>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -480,24 +496,47 @@ fn write_csv_records(path: &str, records: &[CsvRecord], observed_cpus: &str) -> 
     let mut f = File::create(path).map_err(|e| format!("create {path}: {e}"))?;
     writeln!(
         f,
-        "regime,family,dtype,order,m,n,k,batch,row,threads,total_ms,per_item_us,status,note,samples_ms,rayon_threads,vendor_threads"
+        "regime,family,dtype,order,m,n,k,batch,row,threads,total_ms,per_item_us,status,note,samples_ms,rayon_threads,vendor_threads,verify_steady_allocs,verify_steady_alloc_bytes,verify_inv_steady_allocs,verify_inv_steady_alloc_bytes"
     )
     .map_err(|e| e.to_string())?;
 
     for rec in records {
-        let (total_ms, per_item_us, status, note, samples_json) = match &rec.outcome {
-            CellOutcome::Verified => (
+        let (
+            total_ms,
+            per_item_us,
+            status,
+            note,
+            samples_json,
+            verify_allocs,
+            verify_alloc_bytes,
+            verify_inv_allocs,
+            verify_inv_alloc_bytes,
+        ) = match &rec.outcome {
+            CellOutcome::Verified {
+                steady_allocs,
+                steady_alloc_bytes,
+                inv_steady_allocs,
+                inv_steady_alloc_bytes,
+            } => (
                 "0.000000".to_string(),
                 "0.000000".to_string(),
                 "ok",
                 String::new(),
                 String::new(),
+                steady_allocs.map_or_else(String::new, |v| v.to_string()),
+                steady_alloc_bytes.map_or_else(String::new, |v| v.to_string()),
+                inv_steady_allocs.map_or_else(String::new, |v| v.to_string()),
+                inv_steady_alloc_bytes.map_or_else(String::new, |v| v.to_string()),
             ),
             CellOutcome::Skipped(reason) => (
                 String::new(),
                 String::new(),
                 "skipped",
                 reason.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
                 String::new(),
             ),
             CellOutcome::Timed(samples) => {
@@ -511,13 +550,17 @@ fn write_csv_records(path: &str, records: &[CsvRecord], observed_cpus: &str) -> 
                     "ok",
                     String::new(),
                     json_list,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
                 )
             }
             CellOutcome::Gates(_) => unreachable!(),
         };
         writeln!(
             f,
-            "{},{},{},,{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             csv_escape(&rec.regime),
             csv_escape(&rec.family),
             csv_escape(&rec.dtype),
@@ -534,6 +577,10 @@ fn write_csv_records(path: &str, records: &[CsvRecord], observed_cpus: &str) -> 
             csv_escape(&samples_json),
             rec.threads,
             rec.threads,
+            verify_allocs,
+            verify_alloc_bytes,
+            verify_inv_allocs,
+            verify_inv_alloc_bytes,
         )
         .map_err(|e| e.to_string())?;
     }
@@ -549,25 +596,55 @@ fn opt_vec_usize_json(v: Option<&[usize]>) -> String {
     v.map_or_else(|| "null".to_string(), vec_usize_json)
 }
 
-fn write_gates_json(path: &str, entries: &[(String, GateMetrics)]) -> Result<(), String> {
+fn write_gates_json(
+    path: &str,
+    observed_cpus: &str,
+    entries: &[(String, GateMetrics)],
+) -> Result<(), String> {
     ensure_parent_dir(path)?;
+    let lib_rev = option_env!("PBENCH_PENCIL_REV").unwrap_or("unknown");
+    let lib_dirty = option_env!("PBENCH_PENCIL_DIRTY") == Some("true");
     let mut f = File::create(path).map_err(|e| format!("create {path}: {e}"))?;
     writeln!(f, "{{").map_err(|e| e.to_string())?;
+    writeln!(
+        f,
+        "  \"library_commit\": \"{}\",",
+        lib_rev.replace('"', "\\\"")
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(f, "  \"library_dirty\": {lib_dirty},").map_err(|e| e.to_string())?;
+    writeln!(
+        f,
+        "  \"observed_cpus\": \"{}\",",
+        observed_cpus.replace('"', "\\\"")
+    )
+    .map_err(|e| e.to_string())?;
     writeln!(f, "  \"cells\": {{").map_err(|e| e.to_string())?;
     for (idx, (key, g)) in entries.iter().enumerate() {
         let comma = if idx + 1 == entries.len() { "" } else { "," };
         writeln!(
             f,
-            "    \"{}\": {{\"plan_ms\": {:.6}, \"first_exec_ms\": {:.6}, \"fwd_first_by_rank\": {}, \"fwd_steady_by_rank\": {}, \"post_fwd_inv_first_by_rank\": {}, \"inv_first_independent\": {}, \"inv_first_by_rank\": {}, \"inv_steady_by_rank\": {}, \"transport_fwd_by_rank\": {}, \"transport_inv_by_rank\": {}, \"max_rank_peak_live_bytes\": {}}}{}",
+            "    \"{}\": {{\"plan_ms\": {:.6}, \"first_exec_ms\": {:.6}, \"fwd_first_by_rank\": {}, \"fwd_steady_by_rank\": {}, \"post_fwd_inv_first_by_rank\": {}, \"post_fwd_inv_steady_by_rank\": {}, \"inv_first_independent\": {}, \"inv_first_by_rank\": {}, \"post_inv_fwd_first_by_rank\": {}, \"inv_steady_by_rank\": {}, \"post_inv_fwd_steady_by_rank\": {}, \"fwd_first_bytes_by_rank\": {}, \"fwd_steady_bytes_by_rank\": {}, \"post_fwd_inv_first_bytes_by_rank\": {}, \"post_fwd_inv_steady_bytes_by_rank\": {}, \"inv_first_bytes_by_rank\": {}, \"post_inv_fwd_first_bytes_by_rank\": {}, \"inv_steady_bytes_by_rank\": {}, \"post_inv_fwd_steady_bytes_by_rank\": {}, \"transport_fwd_by_rank\": {}, \"transport_inv_by_rank\": {}, \"max_rank_peak_live_bytes\": {}}}{}",
             key.replace('"', "\\\""),
             g.plan_ms,
             g.first_exec_ms,
             vec_usize_json(&g.fwd_first_by_rank),
             vec_usize_json(&g.fwd_steady_by_rank),
             vec_usize_json(&g.post_fwd_inv_first_by_rank),
+            vec_usize_json(&g.post_fwd_inv_steady_by_rank),
             g.inv_first_independent,
             opt_vec_usize_json(g.inv_first_by_rank.as_deref()),
+            opt_vec_usize_json(g.post_inv_fwd_first_by_rank.as_deref()),
             vec_usize_json(&g.inv_steady_by_rank),
+            opt_vec_usize_json(g.post_inv_fwd_steady_by_rank.as_deref()),
+            vec_usize_json(&g.fwd_first_bytes_by_rank),
+            vec_usize_json(&g.fwd_steady_bytes_by_rank),
+            vec_usize_json(&g.post_fwd_inv_first_bytes_by_rank),
+            vec_usize_json(&g.post_fwd_inv_steady_bytes_by_rank),
+            opt_vec_usize_json(g.inv_first_bytes_by_rank.as_deref()),
+            opt_vec_usize_json(g.post_inv_fwd_first_bytes_by_rank.as_deref()),
+            vec_usize_json(&g.inv_steady_bytes_by_rank),
+            opt_vec_usize_json(g.post_inv_fwd_steady_bytes_by_rank.as_deref()),
             vec_usize_json(&g.transport_fwd_by_rank),
             vec_usize_json(&g.transport_inv_by_rank),
             g.max_rank_peak_live_bytes,
@@ -663,7 +740,7 @@ fn execute_suite(subcmd: &str, cli: CliArgs) -> Result<(), String> {
                                         row,
                                         cli.threads,
                                     );
-                                    gates.push((key, g));
+                                    gates.push((key, *g));
                                 } else {
                                     let (m, n, k) = shape.csv_mnk();
                                     records.push(CsvRecord {
@@ -694,7 +771,7 @@ fn execute_suite(subcmd: &str, cli: CliArgs) -> Result<(), String> {
                     write_csv_records(csv_path, &records, &observed_cpus)?;
                 }
                 if let Some(out_path) = &cli.out_path {
-                    write_gates_json(out_path, &gates)?;
+                    write_gates_json(out_path, &observed_cpus, &gates)?;
                 }
                 if matches!(mode, Mode::Verify) {
                     let mut out = std::io::stdout().lock();
@@ -767,7 +844,7 @@ fn execute_suite(subcmd: &str, cli: CliArgs) -> Result<(), String> {
                                 row,
                                 1,
                             );
-                            gates.push((key, g));
+                            gates.push((key, *g));
                         } else {
                             let (m, n, k) = shape.csv_mnk();
                             records.push(CsvRecord {
@@ -788,11 +865,59 @@ fn execute_suite(subcmd: &str, cli: CliArgs) -> Result<(), String> {
             }
         }
     }
+    if matches!(mode, Mode::Verify) {
+        type NdVerifyTuple = (String, usize, usize, usize, usize);
+        type NdVerifyGroups =
+            std::collections::BTreeMap<(String, usize, String), Vec<NdVerifyTuple>>;
+        let mut nd_groups = NdVerifyGroups::new();
+        for rec in &records {
+            if let (
+                "c2c_nd_inplace",
+                CellOutcome::Verified {
+                    steady_allocs: Some(allocs),
+                    steady_alloc_bytes: Some(alloc_bytes),
+                    inv_steady_allocs: Some(inv_allocs),
+                    inv_steady_alloc_bytes: Some(inv_alloc_bytes),
+                },
+            ) = (rec.family.as_str(), &rec.outcome)
+            {
+                let shape_tag = format!("{}x{}x{}", rec.m, rec.k, rec.n);
+                nd_groups
+                    .entry((rec.dtype.clone(), rec.batch, rec.row.clone()))
+                    .or_default()
+                    .push((
+                        shape_tag,
+                        *allocs,
+                        *alloc_bytes,
+                        *inv_allocs,
+                        *inv_alloc_bytes,
+                    ));
+            }
+        }
+        for ((dtype, batch, row), entries) in nd_groups {
+            if entries.len() >= 2 {
+                let series_constant = |pick: fn(&NdVerifyTuple) -> usize| -> bool {
+                    let lo = entries.iter().map(pick).min().unwrap_or(0);
+                    let hi = entries.iter().map(pick).max().unwrap_or(0);
+                    lo == hi
+                };
+                if !series_constant(|x| x.1)
+                    || !series_constant(|x| x.2)
+                    || !series_constant(|x| x.3)
+                    || !series_constant(|x| x.4)
+                {
+                    return Err(format!(
+                        "c2c_nd_inplace steady-state verify allocations scaled with shape for ({dtype}, batch={batch}, row={row}): {entries:?}"
+                    ));
+                }
+            }
+        }
+    }
     if let Some(csv_path) = &cli.csv_path {
         write_csv_records(csv_path, &records, &observed_cpus)?;
     }
     if let Some(out_path) = &cli.out_path {
-        write_gates_json(out_path, &gates)?;
+        write_gates_json(out_path, &observed_cpus, &gates)?;
     }
     if matches!(mode, Mode::Verify) {
         println!(
@@ -921,11 +1046,11 @@ fn main() -> ExitCode {
             println!("vendor.name=none");
             println!("vendor.linkage=none");
             println!("fftw.available={fftw_ok}");
-            println!("fftw.f64_version={}", fftw_f64.trim());
+            println!("fftw.f64_version={}", fftw_f64.trim_matches('\0').trim());
             println!("fftw.f64_sha256={fftw_f64_sha}");
-            println!("fftw.f32_version={}", fftw_f32.trim());
+            println!("fftw.f32_version={}", fftw_f32.trim_matches('\0').trim());
             println!("fftw.f32_sha256={fftw_f32_sha}");
-            println!("mpi.library_version={mpi_ver}");
+            println!("mpi.library_version={}", mpi_ver.trim_matches('\0').trim());
             println!("mpi.library_sha256={mpi_sha}");
             println!(
                 "pencil.commit={}",
@@ -942,6 +1067,10 @@ fn main() -> ExitCode {
             println!(
                 "build.rustc={}",
                 option_env!("PBENCH_RUSTC_VERSION").unwrap_or("unknown")
+            );
+            println!(
+                "build.codegen_sha256={}",
+                option_env!("PBENCH_CODEGEN_SHA256").unwrap_or("unknown")
             );
             ExitCode::SUCCESS
         }
