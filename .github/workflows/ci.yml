@@ -150,7 +150,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install MPI, FFTW, and clang prerequisites
+      - name: Install MPI, FFTW, Python YAML, and clang prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -159,15 +159,16 @@ jobs:
             libfftw3-dev \
             libopenmpi-dev \
             openmpi-bin \
-            pkg-config
-
-      - name: Install Rust toolchains (stable and MSRV 1.96.0)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+            pkg-config \
+            python3-yaml
 
       - name: Install MSRV 1.96.0 toolchain
         uses: dtolnay/rust-toolchain@1.96.0
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Materialise pinned pencil-rs source
         run: ./scripts/setup_extern_deps.sh
@@ -215,4 +216,4 @@ jobs:
               --csv "/tmp/verify-dist-rank9-t${ranks}.csv"
           done
 
-          python scripts/record_gates.py pencil-local --binary "$BIN_DIR/pbench-launch" --out /tmp/gates-local.json
+          python3 scripts/record_gates.py pencil-local --binary "$BIN_DIR/pbench-launch" --out /tmp/gates-local.json
