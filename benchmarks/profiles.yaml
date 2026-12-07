@@ -1,0 +1,24 @@
+schema_version: 1
+profiles:
+  - name: xeon6226r-cpu
+    role: development
+    placement: declared
+    description: >-
+      2x Intel Xeon Gold 6226R @ 2.90 GHz, 32 physical / 32 logical cores (1 thread per core, no SMT),
+      2 NUMA nodes of 16 cores each (node 0 = CPUs 0-15, node 1 = CPUs 16-31), 22 MiB L3 shared per
+      16-core socket. Measured 1, 4, and 6 process/thread rows are placed inside NUMA node 1 (CPUs 16,
+      16-19, 16-21) by pinned.sh (`taskset -c`), while the observing side stays on NUMA node 0
+      (CPUs 0-15) in a separate L3 and NUMA domain.
+    cpu: Intel(R) Xeon(R) Gold 6226R CPU @ 2.90GHz
+    logical_cpus: 32
+    l3: "22 MiB shared per 16-core socket: 0-15, 16-31"
+    smt: {threads_per_core: 1, sibling_offset: 32}
+    record_numa: true
+    numa:
+      pin: "CPU affinity only: pinned.sh runs the process (and mpiexec --bind-to none ranks) under taskset -c <measured CPUs>"
+      numactl: "none: no memory policy wrapper; pages are placed by first touch on node 1"
+      numa_balancing: "1"
+    thread_rows:
+      - {threads: 1, measured: "16", observer: "0-15"}
+      - {threads: 4, measured: "16-19", observer: "0-15"}
+      - {threads: 6, measured: "16-21", observer: "0-15"}

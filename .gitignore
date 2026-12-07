@@ -1,0 +1,6 @@
+/extern/
+/target/
+/.venv/
+__pycache__/
+*.pyc
+.campaign.lock

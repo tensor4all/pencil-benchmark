@@ -1,0 +1,44 @@
+# Predeclared T0 baseline comparison and noise-disqualification gates (tensor4all/pencil-rs#232).
+# Committed BEFORE any tenferro candidate measurement per tensor4all-agent-rules
+# rules/common/performance.md ("Performance-Gated Experiment Protocol").
+schema_version: 1
+baseline_tag: T0
+baseline_commit: 26c11b0275b19c76314bd4e845537907de28d997
+
+noise_disqualification:
+  # Relative half-IQR = (Q3 - Q1) / (2 * median) over chronological samples_ms,
+  # plus half-range across process-set medians / (2 * median_of_medians).
+  # If ANY timed cell in either baseline or candidate exceeds this ceiling, the ENTIRE
+  # paired comparison run is marked INCONCLUSIVE (exit code 2); never cherry-pick cells.
+  metric: relative_half_iqr
+  max_relative_half_iqr: 0.05
+  min_samples_per_process: 7
+  min_process_sets: 2
+
+thresholds:
+  # Local plans (local-1d, local-1d-len1, local-3d): both independent forward-first and
+  # independent inverse-first fresh plans must perform 0 first-call and 0 steady-state
+  # Rust heap allocations per execution (counted via GlobalAlloc).
+  max_local_plan_first_allocs: 0
+  max_local_plan_steady_allocs: 0
+  # Distributed plans (E0..E2) warm internal local-stage plans and pool scratch during plan
+  # construction, so independent forward-first and independent inverse-first fresh plans add
+  # 0 first-call warmup allocations above steady-state transport/collective allocations,
+  # 0 shape-scaling allocations between 32x32x32 and 64x64x64, and 0 steady-state increases
+  # above T0.
+  max_distributed_first_call_warmup_allocs: 0
+  max_distributed_shape_scaling_allocs: 0
+  allow_distributed_steady_alloc_increase: false
+  # Max across MPI ranks of per-rank peak Rust-owned live bytes over
+  # plan + workspace + steady-state execution window vs T0 (+2%).
+  max_peak_rust_live_bytes_ratio: 1.02
+  # Median across iterations of per-iteration max wall time across MPI ranks vs T0 (+5%)
+  # on all representative regimes (local-1d, local-3d, dist-3d). Only the declared tiny edge
+  # regimes (length-1 and 12^3 rank-9 smoke) add +0.05 ms slack so sub-100 us MPI barrier
+  # jitter does not masquerade as a kernel regression.
+  max_median_runtime_ratio: 1.05
+  tiny_edge_regimes:
+    - local-1d-len1
+    - dist-len1
+    - dist-rank9
+  tiny_cell_abs_slack_ms: 0.05

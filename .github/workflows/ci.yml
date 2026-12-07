@@ -1,0 +1,218 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  content:
+    name: content
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install campaign-toolkit and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Validate campaign and suite declarations
+        run: python -m campaign_toolkit.declarations
+
+      - name: Run T0 gate checker contract tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Validate pin file format
+        run: |
+          python - <<'PY'
+          import pathlib, re, sys, yaml
+          from campaign_toolkit.stack import rev_file_value
+          pin = rev_file_value(pathlib.Path("pins/pencil-rs.rev").read_text(encoding="utf-8"))
+          if not re.fullmatch(r"[0-9a-f]{40}", pin):
+              sys.exit(f"invalid pins/pencil-rs.rev value: {pin!r}")
+          gates = yaml.safe_load(pathlib.Path("benchmarks/t0-gates.yaml").read_text(encoding="utf-8"))
+          if not re.fullmatch(r"[0-9a-f]{40}", str(gates.get("baseline_commit", ""))):
+              sys.exit("invalid baseline_commit in benchmarks/t0-gates.yaml")
+          print(f"pin={pin} baseline_commit={gates['baseline_commit']}")
+          PY
+
+      - name: Validate recorded runs, T0 gates, and rendered result index
+        run: |
+          ./scripts/setup_extern_deps.sh
+          python - <<'PY'
+          import importlib.util, pathlib, subprocess, sys, yaml
+          from campaign_toolkit.campaign import page_source
+          from campaign_toolkit.check_generated import record_pages
+
+          root = pathlib.Path(".").resolve()
+          data_root = root / "data" / "results"
+          result_root = root / "result"
+          manifests = sorted(data_root.rglob("run.yaml")) if data_root.is_dir() else []
+          pages = record_pages(result_root) if result_root.is_dir() else []
+
+          if manifests:
+              for mpath in manifests:
+                  rel_parts = mpath.relative_to(data_root).parts
+                  if len(rel_parts) != 4:
+                      sys.exit(
+                          f"ERROR: unexpected manifest layout {mpath}; expected data/results/<profile>/<suite>/<run>/run.yaml"
+                      )
+              subprocess.run(
+                  [sys.executable, "scripts/validate_run.py", *(str(m) for m in manifests)],
+                  check=True,
+              )
+              spec = importlib.util.spec_from_file_location(
+                  "check_t0_gates", root / "scripts" / "check_t0_gates.py"
+              )
+              checker = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(checker)
+              gates_yaml = root / "benchmarks" / "t0-gates.yaml"
+              t0_sha = str(yaml.safe_load(gates_yaml.read_text(encoding="utf-8"))["baseline_commit"])
+              validated_run_dirs: set[pathlib.Path] = set()
+              for mpath in manifests:
+                  run_dir = mpath.parent.resolve()
+                  manifest = yaml.safe_load(mpath.read_text(encoding="utf-8"))
+                  lib_commit = (manifest.get("library") or {}).get("commit")
+                  if lib_commit == t0_sha:
+                      base_dir = run_dir
+                  else:
+                      base_dir = checker.find_t0_baseline_run(
+                          root, str(manifest.get("target_profile")), str(manifest.get("suite_id")), t0_sha
+                      )
+                      if base_dir is None:
+                          sys.exit(
+                              f"ERROR: missing T0 ({t0_sha[:12]}) baseline for "
+                              f"({manifest.get('target_profile')}, {manifest.get('suite_id')})"
+                          )
+                  waivers = []
+                  wfile = run_dir / "gate_waivers.yaml"
+                  if wfile.is_file():
+                      wdata = yaml.safe_load(wfile.read_text(encoding="utf-8")) or {}
+                      waivers.extend(str(x) for x in (wdata.get("allow_newly_skipped") or []))
+                  code, lines = checker.evaluate(
+                      gates_yaml,
+                      base_dir,
+                      run_dir,
+                      base_dir / "gates.json",
+                      run_dir / "gates.json",
+                      allow_newly_skipped=waivers,
+                      repo_root=root,
+                  )
+                  if code != 0:
+                      print(
+                          f"ERROR: check_t0_gates failed on {run_dir} (exit {code}):",
+                          file=sys.stderr,
+                      )
+                      for line in lines:
+                          print(f"  {line}", file=sys.stderr)
+                      sys.exit(code)
+                  validated_run_dirs.add(run_dir)
+                  print(f"T0 gates PASS: {run_dir}")
+              for page in pages:
+                  src = page_source(page)
+                  if src is None or src.resolve() not in validated_run_dirs:
+                      sys.exit(
+                          f"ERROR: published report page {page} has no gate-validated run directory under data/results/ (source={src})"
+                      )
+              subprocess.run(
+                  [sys.executable, "-m", "campaign_toolkit.check_generated", "--all"],
+                  check=True,
+              )
+              subprocess.run(["campaign-check-pin-recorded"], check=True)
+          else:
+              if pages:
+                  sys.exit(
+                      f"ERROR: published report pages exist without raw evidence under data/results/: {[str(p) for p in pages]}"
+                  )
+              print("No recorded runs under data/results/ yet; verifying empty index and generated page checks.")
+              subprocess.run(
+                  [sys.executable, "-m", "campaign_toolkit.check_generated", "--all", "--no-index"],
+                  check=True,
+              )
+              subprocess.run([sys.executable, "scripts/gen_index.py", "--write"], check=True)
+              subprocess.run(
+                  ["git", "diff", "--exit-code", "result/INDEX.md", "result/HISTORY.md"],
+                  check=True,
+              )
+          PY
+
+  harness:
+    name: harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MPI, FFTW, and clang prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            libclang-dev \
+            libfftw3-dev \
+            libopenmpi-dev \
+            openmpi-bin \
+            pkg-config
+
+      - name: Install Rust toolchains (stable and MSRV 1.96.0)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Install MSRV 1.96.0 toolchain
+        uses: dtolnay/rust-toolchain@1.96.0
+
+      - name: Materialise pinned pencil-rs source
+        run: ./scripts/setup_extern_deps.sh
+
+      - name: Lint, unit-test, and MSRV-check pbench
+        run: |
+          export BINDGEN_EXTRA_CLANG_ARGS="-I$(gcc -print-file-name=include)"
+          cargo fmt --all -- --check
+          cargo clippy --workspace --profile ci --all-targets --locked -- -D warnings
+          cargo test --workspace --profile ci --locked
+          cargo +1.96.0 check --workspace --all-targets --locked
+
+      - name: Build release pbench against pinned pencil-rs and verify local + 1/4/6-rank MPI grids
+        run: |
+          export OMPI_MCA_btl_vader_single_copy_mechanism=none
+          ./scripts/build_for_pencil_rev.sh extern/pencil-rs /tmp/pbench-build.env pbench-launch
+          source /tmp/pbench-build.env
+          "$BIN_DIR/pbench-launch" info --threads 4
+
+          "$BIN_DIR/pbench-launch" verify --threads 1 --regime local-1d \
+            --family c2c_1d,r2c_1d,c2r_1d,r2r_dct1,r2r_dct2,r2r_dct3,r2r_dct4,r2r_dst1,r2r_dst2,r2r_dst3,r2r_dst4,dht_1d \
+            --n 63,64,256 --batch 64 --dtype f32,f64 --rows rustfft,fftw \
+            --csv /tmp/verify-local-1d.csv
+          "$BIN_DIR/pbench-launch" verify --threads 1 --regime local-1d-len1 \
+            --family c2c_1d,r2c_1d,c2r_1d,r2r_dct2,r2r_dst2,dht_1d \
+            --n 1 --batch 64 --dtype f32,f64 --rows rustfft,fftw \
+            --csv /tmp/verify-local-len1.csv
+          "$BIN_DIR/pbench-launch" verify --threads 1 --regime local-3d \
+            --family c2c_nd_inplace,local_transpose \
+            --n 32x32x32,64x64x64 --batch 1 --dtype f32,f64 --rows rustfft,fftw \
+            --csv /tmp/verify-local-3d.csv
+
+          for ranks in 1 4 6; do
+            timeout 120s "$BIN_DIR/pbench-launch" verify --threads "$ranks" --regime dist-3d \
+              --family dist_c2c_a2a,dist_c2c_p2p,dist_c2c_inplace_a2a,dist_c2c_inplace_p2p,dist_r2c_a2a,dist_r2c_p2p,dist_c2r_a2a,dist_c2r_p2p,dist_r2r_dct2_a2a,dist_r2r_dct2_p2p,dist_r2r_inplace_a2a,dist_r2r_inplace_p2p,dist_dht_a2a,dist_dht_p2p,dist_dht_inplace_a2a,dist_dht_inplace_p2p,dist_mixed_c2c_r2r_a2a,dist_mixed_c2c_r2r_p2p,dist_mixed_c2c_r2r_inplace_a2a,dist_mixed_c2c_r2r_inplace_p2p,dist_mixed_r2c_r2r_a2a,dist_mixed_r2c_r2r_p2p \
+              --n 32x32x32,64x64x64 --batch 1 --dtype f32,f64 --rows rustfft,fftw \
+              --csv "/tmp/verify-dist-3d-t${ranks}.csv"
+            timeout 60s "$BIN_DIR/pbench-launch" verify --threads "$ranks" --regime dist-len1 \
+              --family dist_r2c_a2a,dist_r2c_p2p,dist_c2r_a2a,dist_c2r_p2p \
+              --n 1x24x24 --batch 1 --dtype f32,f64 --rows rustfft,fftw \
+              --csv "/tmp/verify-dist-len1-t${ranks}.csv"
+            timeout 60s "$BIN_DIR/pbench-launch" verify --threads "$ranks" --regime dist-rank9 \
+              --family dist_c2c_rank9_a2a,dist_c2c_rank9_p2p,dist_c2c_rank9_inplace_a2a,dist_c2c_rank9_inplace_p2p \
+              --n 12x12x12 --batch 2 --dtype f32,f64 --rows rustfft,fftw \
+              --csv "/tmp/verify-dist-rank9-t${ranks}.csv"
+          done
+
+          python scripts/record_gates.py pencil-local --binary "$BIN_DIR/pbench-launch" --out /tmp/gates-local.json

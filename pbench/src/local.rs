@@ -1,0 +1,872 @@
+//! Single-process local FFT and `local_transpose` verification, timing, and gate metrics.
+
+use std::f64::consts::{PI, TAU};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mpi::topology::{Communicator, SimpleCommunicator};
+use num_complex::Complex;
+use pencil_array::{
+    AxisPermutation, ExtraShape, LocalTransposePlan, MpiTopology, Pencil, PencilArray,
+};
+use pencil_fft::{
+    FftReal, LocalC2cNdPlan, LocalC2cPlan, LocalDhtPlan, LocalR2cPlan, LocalR2rPlan, PlanOptions,
+    R2rKind, R2rScalar,
+};
+
+use crate::alloc_counter;
+use crate::{BenchScalar, CellOutcome, GateMetrics, Mode, ShapeSpec};
+
+pub fn fftw_available() -> bool {
+    LocalC2cPlan::<f32>::new_fftw(4, PlanOptions::default()).is_ok()
+        && LocalC2cPlan::<f64>::new_fftw(4, PlanOptions::default()).is_ok()
+}
+
+pub fn run_local_cell<R>(
+    world: Option<&SimpleCommunicator>,
+    family: &str,
+    row: &str,
+    shape: ShapeSpec,
+    batch: usize,
+    mode: Mode,
+) -> Result<CellOutcome, String>
+where
+    R: BenchScalar + FftReal + R2rScalar<Real = R>,
+{
+    let use_fftw = match row {
+        "rustfft" => false,
+        "fftw" => true,
+        other => return Err(format!("unknown engine row {other:?}")),
+    };
+
+    if use_fftw && (family == "c2c_nd_inplace" || family == "local_transpose") {
+        let reason = if family == "c2c_nd_inplace" {
+            "LocalC2cNdPlan has no fftw constructor at T0"
+        } else {
+            "array transpose is backend-independent"
+        };
+        return Ok(CellOutcome::Skipped(reason.to_string()));
+    }
+    if use_fftw && !fftw_available() {
+        return Ok(CellOutcome::Skipped("fftw runtime unavailable".to_string()));
+    }
+
+    match family {
+        "c2c_1d" => eval_c2c_1d::<R>(shape.d0, batch, use_fftw, mode),
+        "r2c_1d" => eval_r2c_1d::<R>(shape.d0, batch, use_fftw, false, mode),
+        "c2r_1d" => eval_r2c_1d::<R>(shape.d0, batch, use_fftw, true, mode),
+        "r2r_dct1" => eval_r2r_1d::<R>(shape.d0, batch, R2rKind::DctI, use_fftw, mode),
+        "r2r_dct2" => eval_r2r_1d::<R>(shape.d0, batch, R2rKind::DctII, use_fftw, mode),
+        "r2r_dct3" => eval_r2r_1d::<R>(shape.d0, batch, R2rKind::DctIII, use_fftw, mode),
+        "r2r_dct4" => eval_r2r_1d::<R>(shape.d0, batch, R2rKind::DctIV, use_fftw, mode),
+        "r2r_dst1" => eval_r2r_1d::<R>(shape.d0, batch, R2rKind::DstI, use_fftw, mode),
+        "r2r_dst2" => eval_r2r_1d::<R>(shape.d0, batch, R2rKind::DstII, use_fftw, mode),
+        "r2r_dst3" => eval_r2r_1d::<R>(shape.d0, batch, R2rKind::DstIII, use_fftw, mode),
+        "r2r_dst4" => eval_r2r_1d::<R>(shape.d0, batch, R2rKind::DstIV, use_fftw, mode),
+        "dht_1d" => eval_dht_1d::<R>(shape.d0, batch, use_fftw, mode),
+        "c2c_nd_inplace" => eval_c2c_nd_inplace::<R>(shape.dims3()?, batch, mode),
+        "local_transpose" => {
+            let w = world.ok_or("MPI world required for local_transpose")?;
+            eval_local_transpose_3d::<R>(w, shape.dims3()?, batch, mode)
+        }
+        other => Err(format!("unknown local family {other:?}")),
+    }
+}
+
+fn measure_local<P>(
+    mode: Mode,
+    build_fwd: impl Fn() -> Result<P, String>,
+    build_inv: impl Fn() -> Result<P, String>,
+    mut step_fwd: impl FnMut(&mut P) -> Result<(), String>,
+    verify_fwd: impl FnOnce(&P) -> Result<(), String>,
+    mut step_inv: impl FnMut(&mut P) -> Result<(), String>,
+    verify_roundtrip: impl FnOnce(&P) -> Result<(), String>,
+) -> Result<CellOutcome, String> {
+    match mode {
+        Mode::Gates => {
+            let win1_base = alloc_counter::reset_window();
+            let t_plan = Instant::now();
+            let mut st_fwd = build_fwd()?;
+            let plan_ms = t_plan.elapsed().as_secs_f64() * 1e3;
+
+            let pre_f1 = alloc_counter::snapshot();
+            let t_first = Instant::now();
+            step_fwd(&mut st_fwd)?;
+            let first_exec_ms = t_first.elapsed().as_secs_f64() * 1e3;
+            let post_f1 = alloc_counter::snapshot();
+
+            let pre_pfi1 = alloc_counter::snapshot();
+            step_inv(&mut st_fwd)?;
+            let post_pfi1 = alloc_counter::snapshot();
+
+            let pre_f2 = alloc_counter::snapshot();
+            step_fwd(&mut st_fwd)?;
+            let post_f2 = alloc_counter::snapshot();
+
+            let pre_i2_w1 = alloc_counter::snapshot();
+            step_inv(&mut st_fwd)?;
+            let post_win1 = alloc_counter::snapshot();
+
+            let peak_win1 = post_win1
+                .peak_live_bytes
+                .saturating_sub(win1_base.live_bytes);
+            verify_roundtrip(&st_fwd)?;
+            drop(st_fwd);
+
+            let win2_base = alloc_counter::reset_window();
+            let mut st_inv = build_inv()?;
+            let pre_i1 = alloc_counter::snapshot();
+            step_inv(&mut st_inv)?;
+            let post_i1 = alloc_counter::snapshot();
+
+            step_fwd(&mut st_inv)?;
+
+            let pre_i2 = alloc_counter::snapshot();
+            step_inv(&mut st_inv)?;
+            let post_i2 = alloc_counter::snapshot();
+            let peak_win2 = post_i2.peak_live_bytes.saturating_sub(win2_base.live_bytes);
+            drop(st_inv);
+
+            let f1 = post_f1.alloc_calls.saturating_sub(pre_f1.alloc_calls);
+            let f2 = post_f2.alloc_calls.saturating_sub(pre_f2.alloc_calls);
+            let pfi1 = post_pfi1.alloc_calls.saturating_sub(pre_pfi1.alloc_calls);
+            let i2_w1 = post_win1.alloc_calls.saturating_sub(pre_i2_w1.alloc_calls);
+            let i1 = post_i1.alloc_calls.saturating_sub(pre_i1.alloc_calls);
+            let i2 = post_i2
+                .alloc_calls
+                .saturating_sub(pre_i2.alloc_calls)
+                .max(i2_w1);
+
+            Ok(CellOutcome::Gates(GateMetrics {
+                plan_ms,
+                first_exec_ms,
+                fwd_first_by_rank: vec![f1],
+                fwd_steady_by_rank: vec![f2],
+                post_fwd_inv_first_by_rank: vec![pfi1],
+                inv_first_independent: true,
+                inv_first_by_rank: Some(vec![i1]),
+                inv_steady_by_rank: vec![i2],
+                transport_fwd_by_rank: vec![0],
+                transport_inv_by_rank: vec![0],
+                max_rank_peak_live_bytes: peak_win1.max(peak_win2),
+            }))
+        }
+        Mode::Verify => {
+            let mut st = build_fwd()?;
+            step_fwd(&mut st)?;
+            verify_fwd(&st)?;
+            step_inv(&mut st)?;
+
+            let before = alloc_counter::snapshot();
+            step_fwd(&mut st)?;
+            step_inv(&mut st)?;
+            let after = alloc_counter::snapshot();
+            let allocs = after.alloc_calls.saturating_sub(before.alloc_calls);
+            if allocs != 0 {
+                return Err(format!(
+                    "expected 0 steady-state Rust heap allocations, observed {allocs}"
+                ));
+            }
+            verify_roundtrip(&st)?;
+            Ok(CellOutcome::Verified)
+        }
+        Mode::Run { prime_ms, reps } => {
+            let mut st = build_fwd()?;
+            let prime_dur = Duration::from_millis(prime_ms);
+            let prime_start = Instant::now();
+            loop {
+                step_fwd(&mut st)?;
+                step_inv(&mut st)?;
+                if prime_start.elapsed() >= prime_dur {
+                    break;
+                }
+            }
+            let mut samples = Vec::with_capacity(reps);
+            for _ in 0..reps {
+                let t0 = Instant::now();
+                step_fwd(&mut st)?;
+                step_inv(&mut st)?;
+                samples.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            Ok(CellOutcome::Timed(samples))
+        }
+    }
+}
+
+fn check_1d_fourier_mode<R: BenchScalar>(
+    label: &str,
+    len: usize,
+    got: Complex<R>,
+    input_at: impl Fn(usize) -> (f64, f64),
+) -> Result<(), String> {
+    let k = usize::from(len > 1);
+    let mut want_re = 0.0_f64;
+    let mut want_im = 0.0_f64;
+    for j in 0..len {
+        let (xr, xi) = input_at(j);
+        let theta = TAU * (j as f64) * (k as f64) / (len as f64);
+        let (c, s) = (theta.cos(), -theta.sin());
+        want_re += xr * c - xi * s;
+        want_im += xr * s + xi * c;
+    }
+    let (gr, gi) = (R::to_f64(got.re), R::to_f64(got.im));
+    if !gr.is_finite() || !gi.is_finite() {
+        return Err(format!("MISMATCH {label} mode {k}: non-finite spectrum"));
+    }
+    let tol = R::tol() * (1.0 + len as f64) * (1.0 + want_re.abs() + want_im.abs());
+    if (gr - want_re).abs() > tol || (gi - want_im).abs() > tol {
+        return Err(format!(
+            "MISMATCH {label} mode {k}: got ({gr}, {gi}), want ({want_re}, {want_im})"
+        ));
+    }
+    Ok(())
+}
+
+fn eval_c2c_1d<R: BenchScalar + FftReal>(
+    len: usize,
+    batch: usize,
+    use_fftw: bool,
+    mode: Mode,
+) -> Result<CellOutcome, String> {
+    let total = len.checked_mul(batch).ok_or("size overflow")?;
+    struct State<R: FftReal> {
+        plan: LocalC2cPlan<R>,
+        src: Vec<Complex<R>>,
+        mid: Vec<Complex<R>>,
+        dst: Vec<Complex<R>>,
+        scratch: Vec<Complex<R>>,
+    }
+    let build = |seed_mid: bool| -> Result<State<R>, String> {
+        let plan = if use_fftw {
+            LocalC2cPlan::<R>::new_fftw(len, PlanOptions::default()).map_err(|e| e.to_string())?
+        } else {
+            LocalC2cPlan::<R>::new(len).map_err(|e| e.to_string())?
+        };
+        let scratch = vec![R::zero_c(); plan.scratch_len()];
+        let mut src = vec![R::zero_c(); total];
+        let mut mid = vec![R::zero_c(); total];
+        if seed_mid {
+            for (i, slot) in mid.iter_mut().enumerate() {
+                *slot = R::sample_complex(i);
+            }
+        } else {
+            for (i, slot) in src.iter_mut().enumerate() {
+                *slot = R::sample_complex(i);
+            }
+        }
+        Ok(State {
+            plan,
+            src,
+            mid,
+            dst: vec![R::zero_c(); total],
+            scratch,
+        })
+    };
+
+    measure_local(
+        mode,
+        || build(false),
+        || build(true),
+        |s| {
+            s.plan
+                .forward(&s.src, &mut s.mid, &mut s.scratch)
+                .map_err(|e| e.to_string())
+        },
+        |s| {
+            let k = usize::from(len > 1);
+            check_1d_fourier_mode("c2c_1d", len, s.mid[k], |j| {
+                let v = R::sample_complex(j);
+                (R::to_f64(v.re), R::to_f64(v.im))
+            })
+        },
+        |s| {
+            s.plan
+                .inverse(&s.mid, &mut s.dst, &mut s.scratch)
+                .map_err(|e| e.to_string())
+        },
+        |s| R::check_complex_fn("c2c_1d", &s.dst, total, R::sample_complex, len),
+    )
+}
+
+fn analytic_c2r_1d_spec<R: BenchScalar>(real_len: usize, batch_idx: usize, k: usize) -> Complex<R> {
+    let sb = 1.0 + 0.125 * ((batch_idx % 8) as f64);
+    if k == 0 {
+        Complex::new(R::from_f64(1.25 * sb), R::zero_r())
+    } else if real_len == 2 && k == 1 {
+        Complex::new(R::from_f64(-0.5 * sb), R::zero_r())
+    } else if real_len >= 3 && k == 1 {
+        Complex::new(R::from_f64(0.375 * sb), R::from_f64(-0.625 * sb))
+    } else if real_len >= 4 && real_len.is_multiple_of(2) && k == real_len / 2 {
+        Complex::new(R::from_f64(-0.25 * sb), R::zero_r())
+    } else {
+        R::zero_c()
+    }
+}
+
+fn analytic_c2r_1d_inverse_real<R: BenchScalar>(real_len: usize, batch_idx: usize, j: usize) -> R {
+    let sb = 1.0 + 0.125 * ((batch_idx % 8) as f64);
+    let mut y = 1.25 * sb;
+    let alt = if j.is_multiple_of(2) { 1.0 } else { -1.0 };
+    if real_len == 2 {
+        y += (-0.5 * sb) * alt;
+    } else if real_len >= 3 {
+        let theta = TAU * (j as f64) / (real_len as f64);
+        y += 2.0 * sb * (0.375 * theta.cos() + 0.625 * theta.sin());
+        if real_len >= 4 && real_len.is_multiple_of(2) {
+            y += (-0.25 * sb) * alt;
+        }
+    }
+    R::from_f64(y / (real_len as f64))
+}
+
+fn eval_r2c_1d<R: BenchScalar + FftReal>(
+    real_len: usize,
+    batch: usize,
+    use_fftw: bool,
+    c2r_primary: bool,
+    mode: Mode,
+) -> Result<CellOutcome, String> {
+    let real_total = real_len.checked_mul(batch).ok_or("size overflow")?;
+    let complex_len = real_len / 2 + 1;
+    let spec_total = complex_len.checked_mul(batch).ok_or("size overflow")?;
+    let make_plan = || -> Result<LocalR2cPlan<R>, String> {
+        if use_fftw {
+            LocalR2cPlan::<R>::new_fftw(real_len, PlanOptions::default()).map_err(|e| e.to_string())
+        } else {
+            LocalR2cPlan::<R>::new(real_len).map_err(|e| e.to_string())
+        }
+    };
+
+    let fill_analytic_spec = |spec: &mut [Complex<R>]| {
+        for b in 0..batch {
+            for k in 0..complex_len {
+                spec[b * complex_len + k] = analytic_c2r_1d_spec(real_len, b, k);
+            }
+        }
+    };
+
+    struct State<R: FftReal> {
+        plan: LocalR2cPlan<R>,
+        src: Vec<R>,
+        spec: Vec<Complex<R>>,
+        dst: Vec<R>,
+        real_line: Vec<R>,
+        complex_line: Vec<Complex<R>>,
+        scratch: Vec<Complex<R>>,
+    }
+
+    if c2r_primary {
+        let build_c2r = |seed_real_for_inv: bool| -> Result<State<R>, String> {
+            let plan = make_plan()?;
+            let mut spec = vec![R::zero_c(); spec_total];
+            let mut dst = vec![R::zero_r(); real_total];
+            fill_analytic_spec(&mut spec);
+            if seed_real_for_inv {
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    *slot = R::sample_real(i);
+                }
+            }
+            Ok(State {
+                real_line: vec![R::zero_r(); plan.real_len()],
+                complex_line: vec![R::zero_c(); plan.complex_len()],
+                scratch: vec![R::zero_c(); plan.scratch_len()],
+                plan,
+                src: Vec::new(),
+                spec,
+                dst,
+            })
+        };
+        measure_local(
+            mode,
+            || build_c2r(false),
+            || build_c2r(true),
+            |s| {
+                s.plan
+                    .inverse(&s.spec, &mut s.dst, &mut s.complex_line, &mut s.scratch)
+                    .map_err(|e| e.to_string())
+            },
+            |s| {
+                R::check_real_fn(
+                    "c2r_1d_fwd_oracle",
+                    &s.dst,
+                    real_total,
+                    |idx| analytic_c2r_1d_inverse_real(real_len, idx / real_len, idx % real_len),
+                    real_len,
+                )
+            },
+            |s| {
+                s.plan
+                    .forward(&s.dst, &mut s.spec, &mut s.real_line, &mut s.scratch)
+                    .map_err(|e| e.to_string())
+            },
+            |s| {
+                R::check_complex_fn(
+                    "c2r_1d_roundtrip",
+                    &s.spec,
+                    spec_total,
+                    |idx| analytic_c2r_1d_spec(real_len, idx / complex_len, idx % complex_len),
+                    real_len,
+                )
+            },
+        )
+    } else {
+        let build_r2c = |seed_spec_for_inv: bool| -> Result<State<R>, String> {
+            let plan = make_plan()?;
+            let mut src = vec![R::zero_r(); real_total];
+            let mut spec = vec![R::zero_c(); spec_total];
+            for (i, slot) in src.iter_mut().enumerate() {
+                *slot = R::sample_real(i);
+            }
+            if seed_spec_for_inv {
+                fill_analytic_spec(&mut spec);
+            }
+            Ok(State {
+                real_line: vec![R::zero_r(); plan.real_len()],
+                complex_line: vec![R::zero_c(); plan.complex_len()],
+                scratch: vec![R::zero_c(); plan.scratch_len()],
+                plan,
+                src,
+                spec,
+                dst: vec![R::zero_r(); real_total],
+            })
+        };
+        measure_local(
+            mode,
+            || build_r2c(false),
+            || build_r2c(true),
+            |s| {
+                s.plan
+                    .forward(&s.src, &mut s.spec, &mut s.real_line, &mut s.scratch)
+                    .map_err(|e| e.to_string())
+            },
+            |s| {
+                let k = usize::from(real_len > 1);
+                check_1d_fourier_mode("r2c_1d", real_len, s.spec[k], |j| {
+                    (R::to_f64(R::sample_real(j)), 0.0)
+                })
+            },
+            |s| {
+                s.plan
+                    .inverse(&s.spec, &mut s.dst, &mut s.complex_line, &mut s.scratch)
+                    .map_err(|e| e.to_string())
+            },
+            |s| R::check_real_fn("r2c_1d", &s.dst, real_total, R::sample_real, real_len),
+        )
+    }
+}
+
+fn r2r_coeff(kind: R2rKind, n: usize, k: usize, j: usize) -> f64 {
+    match kind {
+        R2rKind::DctI => {
+            if j == 0 || j == n - 1 {
+                if j == n - 1 && k % 2 == 1 { -1.0 } else { 1.0 }
+            } else {
+                2.0 * (PI * (j as f64) * (k as f64) / ((n - 1) as f64)).cos()
+            }
+        }
+        R2rKind::DctII => 2.0 * (PI * ((j as f64) + 0.5) * (k as f64) / (n as f64)).cos(),
+        R2rKind::DctIII => {
+            if j == 0 {
+                1.0
+            } else {
+                2.0 * (PI * (j as f64) * ((k as f64) + 0.5) / (n as f64)).cos()
+            }
+        }
+        R2rKind::DctIV => 2.0 * (PI * ((j as f64) + 0.5) * ((k as f64) + 0.5) / (n as f64)).cos(),
+        R2rKind::DstI => {
+            2.0 * (PI * ((j as f64) + 1.0) * ((k as f64) + 1.0) / ((n + 1) as f64)).sin()
+        }
+        R2rKind::DstII => 2.0 * (PI * ((j as f64) + 0.5) * ((k as f64) + 1.0) / (n as f64)).sin(),
+        R2rKind::DstIII => {
+            if j == n - 1 {
+                if k.is_multiple_of(2) { 1.0 } else { -1.0 }
+            } else {
+                2.0 * (PI * ((j as f64) + 1.0) * ((k as f64) + 0.5) / (n as f64)).sin()
+            }
+        }
+        R2rKind::DstIV => 2.0 * (PI * ((j as f64) + 0.5) * ((k as f64) + 0.5) / (n as f64)).sin(),
+    }
+}
+
+fn eval_r2r_1d<R>(
+    len: usize,
+    batch: usize,
+    kind: R2rKind,
+    use_fftw: bool,
+    mode: Mode,
+) -> Result<CellOutcome, String>
+where
+    R: BenchScalar + FftReal + R2rScalar<Real = R>,
+{
+    let total = len.checked_mul(batch).ok_or("size overflow")?;
+    struct State<R: FftReal + R2rScalar<Real = R>> {
+        plan: LocalR2rPlan<R>,
+        src: Vec<R>,
+        mid: Vec<R>,
+        dst: Vec<R>,
+        emb: Vec<Complex<R>>,
+        scratch: Vec<Complex<R>>,
+    }
+    let build = |seed_mid: bool| -> Result<State<R>, String> {
+        let plan = if use_fftw {
+            LocalR2rPlan::<R>::new_fftw(len, kind, PlanOptions::default())
+                .map_err(|e| e.to_string())?
+        } else {
+            LocalR2rPlan::<R>::new(len, kind).map_err(|e| e.to_string())?
+        };
+        let emb = vec![R::zero_c(); plan.embedding_len()];
+        let scratch = vec![R::zero_c(); plan.scratch_len()];
+        let mut src = vec![R::zero_r(); total];
+        let mut mid = vec![R::zero_r(); total];
+        if seed_mid {
+            for (i, slot) in mid.iter_mut().enumerate() {
+                *slot = R::sample_real(i);
+            }
+        } else {
+            for (i, slot) in src.iter_mut().enumerate() {
+                *slot = R::sample_real(i);
+            }
+        }
+        Ok(State {
+            plan,
+            src,
+            mid,
+            dst: vec![R::zero_r(); total],
+            emb,
+            scratch,
+        })
+    };
+
+    measure_local(
+        mode,
+        || build(false),
+        || build(true),
+        |s| {
+            s.plan
+                .forward(&s.src, &mut s.mid, &mut s.emb, &mut s.scratch)
+                .map_err(|e| e.to_string())
+        },
+        |s| {
+            let k = usize::from(len > 1);
+            let want: f64 = (0..len)
+                .map(|j| R::to_f64(R::sample_real(j)) * r2r_coeff(kind, len, k, j))
+                .sum();
+            let got = R::to_f64(s.mid[k]);
+            let tol = R::tol() * (1.0 + len as f64) * (1.0 + want.abs());
+            if !got.is_finite() || (got - want).abs() > tol {
+                return Err(format!(
+                    "MISMATCH r2r_1d {kind:?} mode {k}: got {got}, want {want}"
+                ));
+            }
+            Ok(())
+        },
+        |s| {
+            s.plan
+                .inverse(&s.mid, &mut s.dst, &mut s.emb, &mut s.scratch)
+                .map_err(|e| e.to_string())
+        },
+        |s| {
+            R::check_real_fn(
+                "r2r_1d",
+                &s.dst,
+                total,
+                R::sample_real,
+                len.saturating_mul(2),
+            )
+        },
+    )
+}
+
+fn eval_dht_1d<R>(
+    len: usize,
+    batch: usize,
+    use_fftw: bool,
+    mode: Mode,
+) -> Result<CellOutcome, String>
+where
+    R: BenchScalar + FftReal + R2rScalar<Real = R>,
+{
+    let total = len.checked_mul(batch).ok_or("size overflow")?;
+    struct State<R: FftReal + R2rScalar<Real = R>> {
+        plan: LocalDhtPlan<R>,
+        src: Vec<R>,
+        mid: Vec<R>,
+        dst: Vec<R>,
+        emb: Vec<Complex<R>>,
+        scratch: Vec<Complex<R>>,
+    }
+    let build = |seed_mid: bool| -> Result<State<R>, String> {
+        let plan = if use_fftw {
+            LocalDhtPlan::<R>::new_fftw(len, PlanOptions::default()).map_err(|e| e.to_string())?
+        } else {
+            LocalDhtPlan::<R>::new(len).map_err(|e| e.to_string())?
+        };
+        let emb = vec![R::zero_c(); plan.embedding_len()];
+        let scratch = vec![R::zero_c(); plan.scratch_len()];
+        let mut src = vec![R::zero_r(); total];
+        let mut mid = vec![R::zero_r(); total];
+        if seed_mid {
+            for (i, slot) in mid.iter_mut().enumerate() {
+                *slot = R::sample_real(i);
+            }
+        } else {
+            for (i, slot) in src.iter_mut().enumerate() {
+                *slot = R::sample_real(i);
+            }
+        }
+        Ok(State {
+            plan,
+            src,
+            mid,
+            dst: vec![R::zero_r(); total],
+            emb,
+            scratch,
+        })
+    };
+
+    measure_local(
+        mode,
+        || build(false),
+        || build(true),
+        |s| {
+            s.plan
+                .forward(&s.src, &mut s.mid, &mut s.emb, &mut s.scratch)
+                .map_err(|e| e.to_string())
+        },
+        |s| {
+            let k = usize::from(len > 1);
+            let want: f64 = (0..len)
+                .map(|j| {
+                    let angle = TAU * (j as f64) * (k as f64) / (len as f64);
+                    R::to_f64(R::sample_real(j)) * (angle.cos() + angle.sin())
+                })
+                .sum();
+            let got = R::to_f64(s.mid[k]);
+            let tol = R::tol() * (1.0 + len as f64) * (1.0 + want.abs());
+            if !got.is_finite() || (got - want).abs() > tol {
+                return Err(format!("MISMATCH dht_1d mode {k}: got {got}, want {want}"));
+            }
+            Ok(())
+        },
+        |s| {
+            s.plan
+                .inverse(&s.mid, &mut s.dst, &mut s.emb, &mut s.scratch)
+                .map_err(|e| e.to_string())
+        },
+        |s| R::check_real_fn("dht_1d", &s.dst, total, R::sample_real, len),
+    )
+}
+
+pub(crate) fn asymmetric_mode_3d(dims: [usize; 3]) -> [usize; 3] {
+    [
+        if dims[0] >= 3 { 1 } else { 0 },
+        if dims[1] >= 5 {
+            2
+        } else {
+            usize::from(dims[1] > 1)
+        },
+        if dims[2] >= 7 {
+            3
+        } else {
+            usize::from(dims[2] > 1)
+        },
+    ]
+}
+
+fn check_local_3d_fourier_mode<R: BenchScalar>(
+    dims: [usize; 3],
+    spectrum: &[Complex<R>],
+) -> Result<(), String> {
+    let vol = dims[0] * dims[1] * dims[2];
+    let [k0, k1, k2] = asymmetric_mode_3d(dims);
+    let mut want_re = 0.0_f64;
+    let mut want_im = 0.0_f64;
+    for i2 in 0..dims[2] {
+        for i1 in 0..dims[1] {
+            for i0 in 0..dims[0] {
+                let idx = i0 + dims[0] * (i1 + dims[1] * i2);
+                let v = R::sample_complex(idx);
+                let theta = TAU
+                    * ((i0 as f64) * (k0 as f64) / (dims[0] as f64)
+                        + (i1 as f64) * (k1 as f64) / (dims[1] as f64)
+                        + (i2 as f64) * (k2 as f64) / (dims[2] as f64));
+                let (c, sn) = (theta.cos(), -theta.sin());
+                let (vr, vi) = (R::to_f64(v.re), R::to_f64(v.im));
+                want_re += vr * c - vi * sn;
+                want_im += vr * sn + vi * c;
+            }
+        }
+    }
+    let got = spectrum[k0 + dims[0] * (k1 + dims[1] * k2)];
+    let (gr, gi) = (R::to_f64(got.re), R::to_f64(got.im));
+    let tol = R::mode_tol() * (1.0 + vol as f64).sqrt() * (1.0 + want_re.abs() + want_im.abs());
+    if !gr.is_finite()
+        || !gi.is_finite()
+        || (gr - want_re).abs() > tol
+        || (gi - want_im).abs() > tol
+    {
+        return Err(format!(
+            "MISMATCH c2c_nd_inplace mode ({k0},{k1},{k2}): got ({gr}, {gi}), want ({want_re}, {want_im}), tol={tol:e}"
+        ));
+    }
+    Ok(())
+}
+
+fn eval_c2c_nd_inplace<R: BenchScalar + FftReal>(
+    dims: [usize; 3],
+    batch: usize,
+    mode: Mode,
+) -> Result<CellOutcome, String> {
+    let shape = [dims[0], dims[1], dims[2], batch];
+    let total: usize = shape.iter().product();
+    let vol = dims[0] * dims[1] * dims[2];
+    struct State<R: FftReal> {
+        plan: LocalC2cNdPlan<R>,
+        buf: Vec<Complex<R>>,
+    }
+    let build = || -> Result<State<R>, String> {
+        let plan =
+            LocalC2cNdPlan::<R>::new_col_major(&shape, &[0, 1, 2]).map_err(|e| e.to_string())?;
+        let buf = (0..total).map(R::sample_complex).collect();
+        Ok(State { plan, buf })
+    };
+
+    measure_local(
+        mode,
+        build,
+        build,
+        |s| s.plan.forward(&mut s.buf).map_err(|e| e.to_string()),
+        |s| check_local_3d_fourier_mode::<R>(dims, &s.buf),
+        |s| s.plan.inverse(&mut s.buf).map_err(|e| e.to_string()),
+        |s| R::check_complex_fn("c2c_nd_inplace", &s.buf, total, R::sample_complex, vol),
+    )
+}
+
+fn eval_local_transpose_3d<R: BenchScalar + FftReal>(
+    world: &SimpleCommunicator,
+    dims: [usize; 3],
+    batch: usize,
+    mode: Mode,
+) -> Result<CellOutcome, String> {
+    if world.size() != 1 {
+        return Err(format!(
+            "local_transpose requires 1 MPI rank, got {}",
+            world.size()
+        ));
+    }
+    let topology = MpiTopology::<1>::new(world, [1]).map_err(|e| e.to_string())?;
+    let p_src = Pencil::<3, 1>::new(Arc::clone(&topology), dims, [0]).map_err(|e| e.to_string())?;
+    let p_mid = p_src
+        .with_permutation(AxisPermutation::new([1, 2, 0]).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let extra = ExtraShape::new([batch]).map_err(|e| e.to_string())?;
+    let total = dims[0] * dims[1] * dims[2] * batch;
+
+    struct State<R> {
+        fwd: LocalTransposePlan<3, 1>,
+        rev: LocalTransposePlan<3, 1>,
+        src: PencilArray<R, 3, 1>,
+        mid: PencilArray<R, 3, 1>,
+        dst: PencilArray<R, 3, 1>,
+    }
+
+    let build = |seed_mid: bool| -> Result<State<R>, String> {
+        let fwd = LocalTransposePlan::new(Arc::clone(&p_src), Arc::clone(&p_mid))
+            .map_err(|e| e.to_string())?;
+        let rev = LocalTransposePlan::new(Arc::clone(&p_mid), Arc::clone(&p_src))
+            .map_err(|e| e.to_string())?;
+        let mut src = PencilArray::from_elem(Arc::clone(&p_src), extra.clone(), R::zero_r())
+            .map_err(|e| e.to_string())?;
+        let mut mid = PencilArray::from_elem(Arc::clone(&p_mid), extra.clone(), R::zero_r())
+            .map_err(|e| e.to_string())?;
+        if seed_mid {
+            for (i, slot) in mid.as_mut_slice().iter_mut().enumerate() {
+                *slot = R::sample_real(i);
+            }
+        } else {
+            for (i, slot) in src.as_mut_slice().iter_mut().enumerate() {
+                *slot = R::sample_real(i);
+            }
+        }
+        let dst = PencilArray::from_elem(Arc::clone(&p_src), extra.clone(), R::zero_r())
+            .map_err(|e| e.to_string())?;
+        Ok(State {
+            fwd,
+            rev,
+            src,
+            mid,
+            dst,
+        })
+    };
+
+    measure_local(
+        mode,
+        || build(false),
+        || build(true),
+        |s| {
+            s.fwd
+                .execute_views(s.src.view(), s.mid.view_mut())
+                .map_err(|e| e.to_string())
+        },
+        |s| {
+            for b in 0..batch {
+                for i2 in 0..dims[2] {
+                    for i1 in 0..dims[1] {
+                        for i0 in 0..dims[0] {
+                            let src_idx = i0 + dims[0] * (i1 + dims[1] * (i2 + dims[2] * b));
+                            let mid_idx = i1 + dims[1] * (i2 + dims[2] * (i0 + dims[0] * b));
+                            if R::to_f64(s.mid.as_slice()[mid_idx])
+                                != R::to_f64(R::sample_real(src_idx))
+                            {
+                                return Err(format!(
+                                    "MISMATCH local_transpose mid[{mid_idx}] != src[{src_idx}]"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+        |s| {
+            s.rev
+                .execute_views(s.mid.view(), s.dst.view_mut())
+                .map_err(|e| e.to_string())
+        },
+        |s| {
+            R::check_real_fn(
+                "local_transpose",
+                s.dst.as_slice(),
+                total,
+                R::sample_real,
+                1,
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asymmetric_3d_mode_rejects_zeroed_or_axis_swapped_f32_spectrum() {
+        let dims = [32_usize, 32, 32];
+        let shape = [dims[0], dims[1], dims[2], 1];
+        let total: usize = shape.iter().product();
+        let mut plan = LocalC2cNdPlan::<f32>::new_col_major(&shape, &[0, 1, 2]).unwrap();
+        let mut buf: Vec<Complex<f32>> = (0..total).map(f32::sample_complex).collect();
+        plan.forward(&mut buf).unwrap();
+        assert!(check_local_3d_fourier_mode::<f32>(dims, &buf).is_ok());
+
+        let idx_123 = 1 + dims[0] * (2 + dims[1] * 3);
+        let idx_321 = 3 + dims[0] * (2 + dims[1]);
+        let mut swapped = buf.clone();
+        swapped.swap(idx_123, idx_321);
+        assert!(check_local_3d_fourier_mode::<f32>(dims, &swapped).is_err());
+
+        let mut zeroed = buf;
+        zeroed[idx_123] = Complex::new(0.0, 0.0);
+        assert!(check_local_3d_fourier_mode::<f32>(dims, &zeroed).is_err());
+    }
+}

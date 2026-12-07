@@ -1,0 +1,30 @@
+[workspace]
+members = ["pbench"]
+exclude = ["extern"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+repository = "https://github.com/tensor4all/pencil-benchmark"
+
+[profile.dev]
+opt-level = 0
+debug = 0
+debug-assertions = true
+overflow-checks = true
+incremental = true
+
+[profile.test]
+opt-level = 0
+debug = 0
+debug-assertions = true
+overflow-checks = true
+incremental = true
+
+[profile.ci]
+inherits = "test"
+debug = 0
+incremental = false
+strip = "symbols"

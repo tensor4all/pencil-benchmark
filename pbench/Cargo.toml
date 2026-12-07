@@ -1,0 +1,15 @@
+[package]
+name = "pbench"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc = "0.2"
+mpi = { package = "rsmpi-rt", version = "0.9.0", default-features = false, features = ["complex", "mpi-sys-backend"] }
+num-complex = "0.4.6"
+pencil-array = { git = "https://github.com/tensor4all/pencil-rs", rev = "26c11b0275b19c76314bd4e845537907de28d997", default-features = false, features = ["system"] }
+pencil-fft = { git = "https://github.com/tensor4all/pencil-rs", rev = "26c11b0275b19c76314bd4e845537907de28d997", default-features = false, features = ["system", "fftw"] }
+pencil-fftw = { git = "https://github.com/tensor4all/pencil-rs", rev = "26c11b0275b19c76314bd4e845537907de28d997" }

@@ -1,0 +1,96 @@
+schema_version: 1
+id: pencil-benchmark
+
+measured:
+  name: pencil-rs
+  url: https://github.com/tensor4all/pencil-rs
+  pin_file: pins/pencil-rs.rev
+  extern_dir: extern/pencil-rs
+  build_script: scripts/build_for_pencil_rev.sh
+  binary: pbench-launch
+  provider_packages:
+    - rustfft
+    - realfft
+    - mpi
+    - num-complex
+  pin_env:
+    rev: PENCIL_REV
+    dirty: PENCIL_DIRTY
+    dir: PENCIL_DIR
+    features: BUILD_FEATURES
+    bin_dir: BIN_DIR
+  protocol: campaign
+  require_allocation: true
+
+identities: [library]
+
+profiles_file: benchmarks/profiles.yaml
+suites_dir: benchmarks/suites
+data_dir: data/results
+result_dir: result
+
+engines:
+  rustfft: pencil-rs
+  fftw: pencil-rs
+
+vendor_providers: []
+external_providers: []
+
+vendor_env:
+  - RAYON_NUM_THREADS
+  - OMP_NUM_THREADS
+
+csv_columns:
+  - regime
+  - family
+  - dtype
+  - order
+  - m
+  - n
+  - k
+  - batch
+  - row
+  - threads
+  - total_ms
+  - per_item_us
+  - status
+  - note
+  - samples_ms
+  - rayon_threads
+  - vendor_threads
+
+page_name: "{library12}{version}{dirty}{timing}"
+
+default_invalidated_by:
+  - crates/pencil-array/**
+  - crates/pencil-fft/**
+  - crates/pencil-fftw/**
+  - Cargo.toml
+  - Cargo.lock
+
+timing:
+  version: 2
+  aa: 2
+  reps: 7
+  prime_ms: 250
+  baseline:
+    prime_ms: 250
+    reps: 7
+    min_verdict_ratio: 1.05
+    reference: docs/timing-policy.md
+
+report:
+  verdicts: false
+  library_label: pencil-rs commit
+  provider_label: pencil-rs backend rows
+  harness_label: pencil-benchmark commit
+  index_generator: scripts/gen_index.py
+  setup_script: scripts/setup_extern_deps.sh
+  verify_note: |
+    Every row below passed `{binary} verify` on the same grid before timing: each transform
+    family is checked by roundtrip reconstruction and known-value invariants (or position-weighted
+    element identity for `local_transpose`), plus steady-state Rust heap allocation checks.
+    `rustfft` and `fftw` are two backend modes of the same library (`pencil-rs`), so no cross-arm
+    competition verdicts are printed. In `pencil-distributed`, the `threads` column records the
+    MPI rank count (1, 4, or 6 processes at 1 thread per rank), and each sample is the per-iteration
+    maximum wall time across all MPI ranks.
