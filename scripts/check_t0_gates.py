@@ -134,6 +134,17 @@ def canonical_key(base_tuple: tuple[str, ...]) -> str:
     return "/".join(base_tuple)
 
 
+def set_median_min_sets(noise_cfg: dict, manifest: dict) -> int | None:
+    """Minimum process sets when the run's suite uses the set-median rule (pencil-benchmark#2)."""
+    return (noise_cfg.get("set_median_suites") or {}).get(manifest.get("suite_id"))
+
+
+def cell_runtime_ms(sample_lists: list[list[float]], set_median_rule: bool) -> float:
+    if set_median_rule:
+        return statistics.median(statistics.median(vals) for vals in sample_lists)
+    return statistics.median(v for vals in sample_lists for v in vals)
+
+
 def shape_mnk(shape: str, family: str) -> tuple[str, str, str]:
     dims = str(shape).split("x")
     if len(dims) == 1:
@@ -992,6 +1003,14 @@ def validate_gates_config(cfg: object, source: pathlib.Path) -> tuple[str, dict,
         noise_cfg.get("min_process_sets"),
         min_val=2,
     )
+    set_median_suites = noise_cfg.get("set_median_suites", {})
+    if not isinstance(set_median_suites, dict):
+        raise ValueError(f"{source}: noise_disqualification.set_median_suites must be a mapping")
+    for suite_id, min_sets in set_median_suites.items():
+        # Below 4 sets the quartiles of the set medians are interpolations of the extremes.
+        parse_cfg_nonneg_int(
+            source, f"noise_disqualification.set_median_suites.{suite_id}", min_sets, min_val=4
+        )
     if noise_cfg.get("disqualify_on_post_run_busy_retry") is not True:
         raise ValueError(
             f"{source}: noise_disqualification.disqualify_on_post_run_busy_retry must be true"
@@ -2415,6 +2434,11 @@ def check_noise(
         raise ValueError(f"{label}: repetitions={reps} < min_samples_per_process={min_samples}")
     if sets < min_sets:
         raise ValueError(f"{label}: aa={sets} < min_process_sets={min_sets}")
+    set_median_sets = set_median_min_sets(noise_cfg, manifest)
+    if set_median_sets is not None and sets < set_median_sets:
+        raise ValueError(
+            f"{label}: aa={sets} < set_median_suites.{manifest.get('suite_id')}={set_median_sets}"
+        )
 
     noisy: list[str] = []
     for key in sorted(per_cell_sets):
@@ -2427,6 +2451,21 @@ def check_noise(
                 )
         set_medians = [statistics.median(vals) for vals in sample_lists]
         med_of_meds = statistics.median(set_medians)
+        if set_median_sets is not None:
+            # A minority of slow sets (ASLR layouts) is tolerated; a split near the median is not.
+            cross_spread = relative_half_iqr(set_medians)
+            slow = sum(abs(m - med_of_meds) > max_rel * med_of_meds for m in set_medians)
+            if slow:
+                print(
+                    f"{label} {canonical_key(key)}: {slow}/{sets} slow set(s), set medians (ms) "
+                    + ", ".join(f"{m:.6f}" for m in set_medians)
+                )
+            if cross_spread > max_rel:
+                noisy.append(
+                    f"{label} cross-set {canonical_key(key)}: set_median_half_iqr={cross_spread:.4f} "
+                    f"> {max_rel:.4f} ({slow}/{sets} slow set(s))"
+                )
+            continue
         cross_spread = (max(set_medians) - min(set_medians)) / (2.0 * med_of_meds)
         if cross_spread > max_rel:
             noisy.append(
@@ -3441,11 +3480,10 @@ def _evaluate_impl(
     tiny_regimes = set(thresh.get("tiny_edge_regimes") or [])
     tiny_slack_ms = float(thresh["tiny_cell_abs_slack_ms"])
 
+    set_median_rule = set_median_min_sets(noise_cfg, cand_manifest) is not None
     for key in sorted(set(base_sets) & set(cand_sets)):
-        base_pooled = [v for s in base_sets[key] for v in s]
-        cand_pooled = [v for s in cand_sets[key] for v in s]
-        base_med = statistics.median(base_pooled)
-        cand_med = statistics.median(cand_pooled)
+        base_med = cell_runtime_ms(base_sets[key], set_median_rule)
+        cand_med = cell_runtime_ms(cand_sets[key], set_median_rule)
         if key[0] in tiny_regimes:
             limit_ms = max(max_rt_ratio * base_med, base_med + tiny_slack_ms)
         else:

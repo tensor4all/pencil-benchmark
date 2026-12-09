@@ -2513,6 +2513,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     profile, suite_id, checkout_dir = params.profile, params.suite_id, pathlib.Path(params.checkout)
+    try:
+        gates_cfg = yaml.safe_load(checker._read_regular_utf8_nofollow(gates_yaml)) or {}
+        min_sets = checker.set_median_min_sets(
+            gates_cfg.get("noise_disqualification") or {}, {"suite_id": suite_id}
+        )
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
+        print(f"ERROR: invalid or unreadable {gates_yaml}: {exc}", file=sys.stderr)
+        return 1
+    if min_sets is not None and params.aa < min_sets:
+        print(
+            f"ERROR: {suite_id} needs --aa {min_sets} or more (set_median_suites in {gates_yaml.name}); "
+            f"got --aa {params.aa}",
+            file=sys.stderr,
+        )
+        return 1
     all_cpus = list_online_cpu_ids()
     all_policies_before = recorder.collect_measured_cpu_policies(all_cpus)
 

@@ -26,7 +26,8 @@ active_t0_baselines:
 
 noise_disqualification:
   # Relative half-IQR = (Q3 - Q1) / (2 * median) over chronological samples_ms,
-  # plus half-range across process-set medians / (2 * median_of_medians), plus zero
+  # plus half-range across process-set medians / (2 * median_of_medians) (set_median_suites:
+  # relative half-IQR of the set medians), plus zero
   # post-run pinned.sh idle-gate retries ("busy after run ... discarding it") across all
   # verify, timed, and gate .guard logs. If ANY timed cell or guard log in either baseline
   # or candidate violates this gate, the ENTIRE paired comparison run is marked
@@ -35,6 +36,13 @@ noise_disqualification:
   max_relative_half_iqr: 0.05
   min_samples_per_process: 7
   min_process_sets: 2
+  # pencil-benchmark#2: per suite, the minimum process sets and the set-median rule.
+  # The cell value is the median of the per-set medians, and the cross-set gate is the
+  # relative half-IQR of those set medians instead of the half-range, so a minority of
+  # slow sets (ASLR-dependent fftw R2R layouts) does not flip the verdict. 8, not 7:
+  # campaign_toolkit v2 needs aa to be a multiple of the engine count (rustfft, fftw).
+  set_median_suites:
+    pencil-distributed: 8
   disqualify_on_post_run_busy_retry: true
 
 thresholds:
