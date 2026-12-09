@@ -12797,19 +12797,41 @@ class SetMedianNoiseRuleTests(unittest.TestCase):
         return {("dist-3d", "cell"): [[1.15] * 7] * slow + [[1.0] * 7] * (total - slow)}
 
     def noisy(self, slow: int) -> list[str]:
-        with contextlib.redirect_stdout(io.StringIO()):
-            return CHECKER.check_noise(
-                "t", self.manifest("pencil-distributed", 8), self.sets(slow), self.NOISE
+        return CHECKER.check_noise(
+            "t", self.manifest("pencil-distributed", 8), self.sets(slow), self.NOISE
+        )
+
+    def test_flags_three_to_seven_slow_sets_of_eight(self) -> None:
+        # Half-IQR flags 3-5 slow sets; the slow-majority guard adds 6 and 7. All 8 slow is
+        # one mode and cannot be told apart from a uniformly slower run.
+        self.assertEqual([s for s in range(9) if self.noisy(s)], [3, 4, 5, 6, 7])
+
+    def test_reports_both_modes(self) -> None:
+        (msg,) = self.noisy(6)
+        self.assertIn("6/8 slow set(s), fast mode 1.000000 ms, slow mode 1.150000 ms", msg)
+
+    def test_set_medians_artifact(self) -> None:
+        sets = [[1.0] * 7] * 6 + [[1.15] * 7] * 2
+        doc = json.loads(CHECKER.render_set_medians({("dist-3d", "cell"): sets}, 0.05))
+        cell = doc["cells"]["dist-3d/cell"]
+        self.assertEqual(cell["set_medians_ms"][7], {"set": 7, "median_ms": 1.15})
+        self.assertEqual(
+            (cell["recorded_ms"], cell["slow_sets"], cell["fast_mode_ms"], cell["slow_mode_ms"]),
+            (1.0, 2, 1.0, 1.15),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = pathlib.Path(tmp)
+            manifest = self.manifest("pencil-distributed", 8)
+            args = (manifest, {("dist-3d", "cell"): sets}, self.NOISE)
+            self.assertIn("missing", CHECKER.check_set_medians_file("b", run_dir, *args)[0])
+            (run_dir / CHECKER.SET_MEDIANS_FILE).write_text(
+                CHECKER.render_set_medians(args[1], 0.05), encoding="utf-8"
             )
-
-    def test_flags_only_three_to_five_slow_sets_of_eight(self) -> None:
-        self.assertEqual([s for s in range(9) if self.noisy(s)], [3, 4, 5])
-
-    def test_reports_slow_sets(self) -> None:
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            CHECKER.check_noise("t", self.manifest("pencil-distributed", 8), self.sets(1), self.NOISE)
-        self.assertIn("1/8 slow set(s)", out.getvalue())
+            self.assertEqual(CHECKER.check_set_medians_file("b", run_dir, *args), [])
+            (run_dir / CHECKER.SET_MEDIANS_FILE).write_text("{}\n", encoding="utf-8")
+            self.assertIn("differs", CHECKER.check_set_medians_file("b", run_dir, *args)[0])
+            local = (self.manifest("pencil-local", 2), args[1], self.NOISE)
+            self.assertEqual(CHECKER.check_set_medians_file("b", run_dir, *local), [])
 
     def test_other_suites_keep_the_half_range(self) -> None:
         sets = {("local-3d", "cell"): [[1.15] * 7, [1.0] * 7]}

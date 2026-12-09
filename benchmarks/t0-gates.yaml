@@ -39,7 +39,8 @@ noise_disqualification:
   # pencil-benchmark#2: per suite, the minimum process sets and the set-median rule.
   # The cell value is the median of the per-set medians, and the cross-set gate is the
   # relative half-IQR of those set medians instead of the half-range, so a minority of
-  # slow sets (ASLR-dependent fftw R2R layouts) does not flip the verdict. 8, not 7:
+  # slow sets (ASLR-dependent fftw R2R layouts) does not flip the verdict; a slow majority is
+  # INCONCLUSIVE, and set-medians.json records each set median and both mode medians. 8, not 7:
   # campaign_toolkit v2 needs aa to be a multiple of the engine count (rustfft, fftw).
   set_median_suites:
     pencil-distributed: 8
