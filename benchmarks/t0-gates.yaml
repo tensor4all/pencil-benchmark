@@ -18,7 +18,11 @@ approved_suite_sha256:
 # Populated on main by the T0 baseline PR before any non-T0 candidate is measured. On candidate
 # pull requests, CI loads this mapping from origin/${GITHUB_BASE_REF} so a candidate submission
 # cannot choose, bundle, or swap its paired T0 baseline after measurement.
-active_t0_baselines: {}
+active_t0_baselines:
+  xeon6226r-cpu:
+    pencil-local:
+      run: 20261209T055213Z
+      evidence_sha256: 3b958597e3444176a3b0d6b09d1a8457b3075327c9f1c1e1944ed5d08e135e13
 
 noise_disqualification:
   # Relative half-IQR = (Q3 - Q1) / (2 * median) over chronological samples_ms,

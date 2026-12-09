@@ -1,0 +1,39 @@
+{
+  "pin": {
+    "PENCIL_REV": "26c11b0275b19c76314bd4e845537907de28d997",
+    "PENCIL_DIRTY": "false",
+    "PENCIL_DIR": "/tmp/t4a-src/pencil-benchmark/extern/pencil-rs",
+    "BIN_DIR": "/tmp/t4a-src/pencil-benchmark/target/pencil-rev/26c11b0275b1/builds/unpaired.ahPtqI/bin",
+    "BUILD_FEATURES": "",
+    "PBENCH_BUILD_NONCE": "524837dc590a4b6387b76f4202b2a397"
+  },
+  "admission": {
+    "harness": {
+      "commit": "d82ec202b6f4eabb073280f630b11b4ab5bbe348",
+      "dirty": false,
+      "outputs_dirty": false,
+      "excluded_outputs": [
+        "data/results",
+        "result"
+      ],
+      "excluded_sibling_outputs": []
+    },
+    "toolkit": {
+      "commit": "6f2135c9f706b75732a67ed9801458604cf7f6b3",
+      "dirty": false,
+      "measured_path": "/tmp/t4a-src/campaign-toolkit"
+    },
+    "argv": [
+      "scripts/record_run.py",
+      "xeon6226r-cpu",
+      "pencil-local"
+    ]
+  },
+  "binary": {
+    "path": "/tmp/t4a-src/pencil-benchmark/target/pencil-rev/26c11b0275b1/builds/unpaired.ahPtqI/bin/pbench-launch",
+    "sha256": "0d525b30bbd12fe5b369d706de37cc7f75adf18ef35e23cc3e9f28c6b809c868"
+  },
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc\ncommit-hash: 48a229ceaefd4985c50990b14116b6d856af0985\ncommit-date: 2026-09-01\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.1\nLLVM version: 22.1.8\n",
+  "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05)\nrelease: 1.98.1\ncommit-hash: 797e8a9bca276c1c9f9f738d2a20f484fa4eea9d\ncommit-date: 2026-08-05\nhost: x86_64-unknown-linux-gnu\nlibgit2: 1.9.4 (sys:0.21.0 vendored)\nlibcurl: 8.21.0-DEV (sys:0.4.90+curl-8.21.0 vendored ssl:OpenSSL/3.6.3)\nssl: OpenSSL 3.6.3 9 Jun 2026\nos: Ubuntu 26.4.0 (resolute) [64-bit]\n",
+  "env": {}
+}

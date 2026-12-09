@@ -1,0 +1,14 @@
+vendor.name=none
+vendor.linkage=none
+fftw.available=true
+fftw.f64_version=fftw-3.3.10
+fftw.f64_sha256=cfdd0fa6a05ff41eee23d591793ff70883e6e9616c90652876143cf98507795e
+fftw.f32_version=fftw-3.3.10-sse2-avx
+fftw.f32_sha256=8fae0bc5d15b6caf5bb843f6a9328d2b08cd5440bef97722401cffdebc553611
+mpi.library_version=Open MPI v5.0.10, package: Debian OpenMPI, ident: 5.0.10, repo rev: v5.0.10, Feb 23, 2026
+mpi.library_sha256=2f2c24fd885b5b43b6c87a81377487fd2e097a55c844e7ee172ac8ce764aab41
+pencil.commit=26c11b0275b19c76314bd4e845537907de28d997
+pencil.dirty=false
+build.profile=release
+build.rustc=rustc 1.98.1 (48a229cea 2026-09-01)
+build.codegen_sha256=5dc6393a123be92ab55130bffafc631da5244f139fc40bb2bcdc5fc911ae28c9
