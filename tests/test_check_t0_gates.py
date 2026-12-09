@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import uuid
 
 import yaml
@@ -12832,6 +12833,10 @@ class SetMedianNoiseRuleTests(unittest.TestCase):
             self.assertIn("differs", CHECKER.check_set_medians_file("b", run_dir, *args)[0])
             local = (self.manifest("pencil-local", 2), args[1], self.NOISE)
             self.assertEqual(CHECKER.check_set_medians_file("b", run_dir, *local), [])
+            eio = OSError(errno.EIO, "simulated EIO")
+            with unittest.mock.patch.object(CHECKER, "_read_regular_bytes_nofollow", side_effect=eio):
+                with self.assertRaises(OSError):  # left to evaluate() as VERDICT: ERROR
+                    CHECKER.check_set_medians_file("b", run_dir, *args)
 
     def test_other_suites_keep_the_half_range(self) -> None:
         sets = {("local-3d", "cell"): [[1.15] * 7, [1.0] * 7]}

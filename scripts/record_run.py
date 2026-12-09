@@ -2423,12 +2423,6 @@ def handle_post_measurement_gates_and_check(
             file=sys.stderr,
         )
 
-    checker = load_script_module(root, "check_t0_gates")
-    try:
-        checker.write_set_medians(run_dir, root, gates_yaml)
-    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
-        # check_t0_gates.py below reports the missing file or the invalid run as FAIL.
-        print(f"WARNING: could not write {run_dir / checker.SET_MEDIANS_FILE}: {exc}", file=sys.stderr)
     checked_gates_di = _lstat_reg_dev_ino_or_none(run_dir / "gates.json")
     gate_check_cmd = [
         sys.executable,
@@ -2991,6 +2985,13 @@ def _run_locked_measurement(
                 file=sys.stderr,
             )
             return 1
+
+    # Before the --no-publish return, so the manual flow's check_t0_gates.py finds the file too.
+    try:
+        checker.write_set_medians(run_dir, root, gates_yaml)
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
+        # check_t0_gates.py reports the missing file or the invalid run as FAIL.
+        print(f"WARNING: could not write {run_dir / checker.SET_MEDIANS_FILE}: {exc}", file=sys.stderr)
 
     if caller_no_publish:
         return 0
