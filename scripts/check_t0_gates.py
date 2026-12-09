@@ -145,6 +145,63 @@ def cell_runtime_ms(sample_lists: list[list[float]], set_median_rule: bool) -> f
     return statistics.median(v for vals in sample_lists for v in vals)
 
 
+SET_MEDIANS_FILE = "set-medians.json"
+
+
+def set_median_modes(sample_lists: list[list[float]], max_rel: float) -> dict:
+    """Per-set medians and the fast/slow split. A set is slow when its median exceeds the
+    fastest set median by more than max_rel."""
+    set_medians = [statistics.median(vals) for vals in sample_lists]
+    limit = (1.0 + max_rel) * min(set_medians)
+    slow = [m for m in set_medians if m > limit]
+    fast = [m for m in set_medians if m <= limit]
+    return {
+        "set_medians_ms": [{"set": i, "median_ms": m} for i, m in enumerate(set_medians)],
+        "recorded_ms": statistics.median(set_medians),
+        "slow_sets": len(slow),
+        "fast_mode_ms": statistics.median(fast),
+        "slow_mode_ms": statistics.median(slow) if slow else None,
+    }
+
+
+def render_set_medians(per_cell_sets: dict[tuple[str, ...], list[list[float]]], max_rel: float) -> str:
+    cells = {canonical_key(k): set_median_modes(v, max_rel) for k, v in per_cell_sets.items()}
+    return json.dumps({"max_relative_half_iqr": max_rel, "cells": cells}, indent=1, sort_keys=True) + "\n"
+
+
+def write_set_medians(run_dir: pathlib.Path, repo_root: pathlib.Path, gates_yaml: pathlib.Path) -> bool:
+    """Write run_dir/set-medians.json for a set-median suite; return whether it applied."""
+    cfg = yaml.safe_load(_read_regular_utf8_nofollow(gates_yaml)) or {}
+    noise_cfg = cfg.get("noise_disqualification") or {}
+    manifest, per_cell_sets, _, _ = load_run_dir(
+        "run", run_dir, repo_root, approved_suite_shas=parse_approved_suite_sha256(cfg, gates_yaml)
+    )
+    if set_median_min_sets(noise_cfg, manifest) is None:
+        return False
+    text = render_set_medians(per_cell_sets, float(noise_cfg["max_relative_half_iqr"]))
+    (run_dir / SET_MEDIANS_FILE).write_text(text, encoding="utf-8")
+    return True
+
+
+def check_set_medians_file(
+    label: str,
+    run_dir: pathlib.Path,
+    manifest: dict,
+    per_cell_sets: dict[tuple[str, ...], list[list[float]]],
+    noise_cfg: dict,
+) -> list[str]:
+    if set_median_min_sets(noise_cfg, manifest) is None:
+        return []
+    want = render_set_medians(per_cell_sets, float(noise_cfg["max_relative_half_iqr"]))
+    try:
+        got = _read_regular_bytes_nofollow(run_dir / SET_MEDIANS_FILE).decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [f"{label}: missing or unreadable {run_dir / SET_MEDIANS_FILE}: {exc}"]
+    if got != want:
+        return [f"{label}: {run_dir / SET_MEDIANS_FILE} differs from the set medians of its CSVs"]
+    return []
+
+
 def shape_mnk(shape: str, family: str) -> tuple[str, str, str]:
     dims = str(shape).split("x")
     if len(dims) == 1:
@@ -1450,7 +1507,8 @@ def load_run_dir(
     per_cell_sets: dict[tuple[str, ...], list[list[float]]] = {}
     cell_status: dict[tuple[str, ...], str] = {}
 
-    for fname in sorted(manifest["result_files"]):
+    # Numeric set order, so per_cell_sets[key][i] is run<i> even with 10 or more sets.
+    for fname in sorted(manifest["result_files"], key=lambda f: (int(re.match(r"run(\d+)", f).group(1)), f)):
         want_r_reg, want_r_thr = validate_csv_filename_and_affinity(
             label,
             run_dir,
@@ -2452,18 +2510,16 @@ def check_noise(
         set_medians = [statistics.median(vals) for vals in sample_lists]
         med_of_meds = statistics.median(set_medians)
         if set_median_sets is not None:
-            # A minority of slow sets (ASLR layouts) is tolerated; a split near the median is not.
+            # A minority of slow sets (ASLR layouts) is tolerated. A split near the median, or a
+            # slow majority (the recorded value is then the slow mode), is INCONCLUSIVE.
             cross_spread = relative_half_iqr(set_medians)
-            slow = sum(abs(m - med_of_meds) > max_rel * med_of_meds for m in set_medians)
-            if slow:
-                print(
-                    f"{label} {canonical_key(key)}: {slow}/{sets} slow set(s), set medians (ms) "
-                    + ", ".join(f"{m:.6f}" for m in set_medians)
-                )
-            if cross_spread > max_rel:
+            modes = set_median_modes(sample_lists, max_rel)
+            slow = modes["slow_sets"]
+            if cross_spread > max_rel or 2 * slow > sets:
                 noisy.append(
                     f"{label} cross-set {canonical_key(key)}: set_median_half_iqr={cross_spread:.4f} "
-                    f"> {max_rel:.4f} ({slow}/{sets} slow set(s))"
+                    f"(max {max_rel:.4f}), {slow}/{sets} slow set(s), fast mode "
+                    f"{modes['fast_mode_ms']:.6f} ms, slow mode {modes['slow_mode_ms'] or 0.0:.6f} ms"
                 )
             continue
         cross_spread = (max(set_medians) - min(set_medians)) / (2.0 * med_of_meds)
@@ -3292,6 +3348,13 @@ def _evaluate_impl(
         max_paired_age_hours,
         repo_root=root,
     )
+    comp_errs.extend(
+        check_set_medians_file("baseline", pinned_base_dir, base_manifest, base_sets, noise_cfg)
+    )
+    if pinned_cand_dir != pinned_base_dir:
+        comp_errs.extend(
+            check_set_medians_file("candidate", pinned_cand_dir, cand_manifest, cand_sets, noise_cfg)
+        )
     if comp_errs:
         return 1, [*comp_errs, "VERDICT: FAIL"]
 
