@@ -848,6 +848,24 @@ def write_declared_suite_run(
 
 
 class CheckT0GatesContractTests(unittest.TestCase):
+    def test_pin_active_t0_rewrites_only_its_block(self) -> None:
+        text = GATES_YAML.read_text(encoding="utf-8")
+        base = yaml.safe_load(text)
+        entry = {"run": "20260101T000000Z", "evidence_sha256": "a" * 64}
+        for active in ({"p": {"s": entry}}, {"p": {"s": entry, "t": entry}}, {}):
+            out = PINNER._replace_active_t0_block(text, active)
+            self.assertEqual(yaml.safe_load(out), {**base, "active_t0_baselines": active})
+            comments = [ln for ln in text.splitlines() if ln.lstrip().startswith("#")]
+            self.assertEqual(
+                [ln for ln in out.splitlines() if ln.lstrip().startswith("#")], comments
+            )
+            text = out
+        no_key = "schema_version: 1\n"
+        self.assertEqual(
+            yaml.safe_load(PINNER._replace_active_t0_block(no_key, {"p": {"s": entry}})),
+            {"schema_version": 1, "active_t0_baselines": {"p": {"s": entry}}},
+        )
+
     def test_real_declared_suite_cell_counts_and_full_local_grid(self) -> None:
         local_cells = CHECKER.declared_suite_cells(REPO_ROOT, "pencil-local")
         dist_cells = CHECKER.declared_suite_cells(REPO_ROOT, "pencil-distributed")
