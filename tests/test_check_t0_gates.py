@@ -70,7 +70,10 @@ CSV_COLUMNS = [
 def setup_mini_repo(root: pathlib.Path) -> pathlib.Path:
     (root / "benchmarks" / "suites").mkdir(parents=True, exist_ok=True)
     (root / "scripts").mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(GATES_YAML, root / "benchmarks" / "t0-gates.yaml")
+    # The real active_t0_baselines points at runs this mini repo does not have; tests pin their own.
+    gates_cfg = yaml.safe_load(GATES_YAML.read_text(encoding="utf-8"))
+    gates_cfg["active_t0_baselines"] = {}
+    (root / "benchmarks" / "t0-gates.yaml").write_text(yaml.safe_dump(gates_cfg), encoding="utf-8")
     shutil.copyfile(
         REPO_ROOT / "scripts" / "check_t0_gates.py", root / "scripts" / "check_t0_gates.py"
     )

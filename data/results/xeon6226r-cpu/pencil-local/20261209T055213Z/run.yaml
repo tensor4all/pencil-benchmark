@@ -1,0 +1,238 @@
+schema_version: 1
+target_profile: xeon6226r-cpu
+suite_id: pencil-local
+suite_file: benchmarks/suites/pencil-local.yaml
+suite_sha256: a7fc3fd3ae6503714c2c08527663a9dec035bc44a0434477dc197357e3b75f9a
+timestamp: '2026-12-09T05:55:01.598797Z'
+command: scripts/record_run.py xeon6226r-cpu pencil-local
+library:
+  url: https://github.com/tensor4all/pencil-rs
+  commit: 26c11b0275b19c76314bd4e845537907de28d997
+  dirty: false
+  features: []
+  measured_path: /tmp/t4a-src/pencil-benchmark/extern/pencil-rs
+  version: null
+harness:
+  commit: d82ec202b6f4eabb073280f630b11b4ab5bbe348
+  dirty: false
+  outputs_dirty: false
+  excluded_outputs:
+  - data/results
+  - result
+  excluded_sibling_outputs: []
+toolkit:
+  commit: 6f2135c9f706b75732a67ed9801458604cf7f6b3
+  dirty: false
+  measured_path: /tmp/t4a-src/campaign-toolkit
+verification_files:
+- verify-local-1d-1t.csv
+- verify-local-1d-len1-1t.csv
+- verify-local-1d-len1-dht-1t.csv
+- verify-local-3d-1t.csv
+binary:
+  path: /tmp/t4a-src/pencil-benchmark/target/pencil-rev/26c11b0275b1/builds/unpaired.ahPtqI/bin/pbench-launch
+  sha256: 0d525b30bbd12fe5b369d706de37cc7f75adf18ef35e23cc3e9f28c6b809c868
+host:
+  power:
+    intel_no_turbo: '1'
+    governor: schedutil
+    scaling_max_freq_khz: '2900000'
+    smt:
+      active: '0'
+      control: notsupported
+  numa:
+    nodes: 2
+    cpulists:
+      '0': 0-15
+      '1': 16-31
+    balancing: '1'
+  role: development
+  hostname: shimanto
+  cpu: Intel(R) Xeon(R) Gold 6226R CPU @ 2.90GHz
+  os: Linux 7.0.0-43-generic
+  arch: x86_64
+  logical_cpus: 32
+  l3: 44 MiB (2 instances)
+  l3_domains: '22 MiB shared per 16-core socket: 0-15, 16-31'
+  notes: 2x Intel Xeon Gold 6226R @ 2.90 GHz, 32 physical / 32 logical cores (1 thread
+    per core, no SMT), 2 NUMA nodes of 16 cores each (node 0 = CPUs 0-15, node 1 =
+    CPUs 16-31), 22 MiB L3 shared per 16-core socket. Measured 1, 4, and 6 process/thread
+    rows are placed inside NUMA node 1 (CPUs 16, 16-19, 16-21) by pinned.sh (`taskset
+    -c`), while the observing side stays on NUMA node 0 (CPUs 0-15) in a separate
+    L3 and NUMA domain.
+build:
+  toolchain:
+    rustc: 'rustc 1.98.1 (48a229cea 2026-09-01)
+
+      binary: rustc
+
+      commit-hash: 48a229ceaefd4985c50990b14116b6d856af0985
+
+      commit-date: 2026-09-01
+
+      host: x86_64-unknown-linux-gnu
+
+      release: 1.98.1
+
+      LLVM version: 22.1.8
+
+      '
+    rustc_release: 1.98.1
+    rustflags: null
+    target_cpu: null
+threads:
+  counts:
+  - 1
+  cpu_sets:
+    '1': '16'
+  pinned: true
+  allocation:
+    source: Cpus_allowed_list of /proc/self/status, read inside the measured process
+      (the harness's <csv>.affinity sidecar)
+    required_placement: declared
+    ok: true
+    rows:
+      '1':
+        placement: declared
+        declared: '16'
+        recorded: '16'
+        recorded_count: 1
+        nodes: 0/1
+        cells: 12
+        matches_declaration: true
+        symmetric: true
+        problems: []
+  observer:
+    affinity: 0-15
+    free_cpus: 0-15
+    source: os.sched_getaffinity(0) in the recording process
+  env:
+    RAYON_NUM_THREADS: null
+    OMP_NUM_THREADS: null
+  note: the vendor's budget is set by the harness from the row's thread count and
+    read back before each measurement; these variables were removed from the measured
+    process's environment so it cannot inherit a different one
+timing_policy:
+  version: 2
+  minimum_untimed_priming_ms: 250
+  statistic: median
+  row_rotation_step: 1
+  repetitions: 7
+  notes: descriptive process medians under a rotating engine-order schedule; raw samples
+    and the verification census are retained
+guards:
+  idle_window_seconds: 3
+  max_busy_percent: 5.0
+  attempts: 3
+  sibling_aware: true
+  logs:
+  - run0-local-1d-1t.guard
+  - run0-local-1d-len1-1t.guard
+  - run0-local-1d-len1-dht-1t.guard
+  - run0-local-3d-1t.guard
+  - run1-local-1d-1t.guard
+  - run1-local-1d-len1-1t.guard
+  - run1-local-1d-len1-dht-1t.guard
+  - run1-local-3d-1t.guard
+  - verify-local-1d-1t.guard
+  - verify-local-1d-len1-1t.guard
+  - verify-local-1d-len1-dht-1t.guard
+  - verify-local-3d-1t.guard
+providers:
+- name: pencil-rs
+  version: null
+  commit: null
+  path: null
+  note: the provider in the measured revision; see library above
+- name: num-complex
+  version: 0.4.6
+  commit: null
+  path: null
+  note: linked dependency of the measured provider; source registry+https://github.com/rust-lang/crates.io-index
+- name: realfft
+  version: 3.5.0
+  commit: null
+  path: null
+  note: linked dependency of the measured provider; source registry+https://github.com/rust-lang/crates.io-index
+- name: rustfft
+  version: 6.4.1
+  commit: null
+  path: null
+  note: linked dependency of the measured provider; source registry+https://github.com/rust-lang/crates.io-index
+invalidated_by:
+- crates/pencil-array/**
+- crates/pencil-fft/**
+- crates/pencil-fftw/**
+- Cargo.toml
+- Cargo.lock
+result_files:
+- run0-local-1d-1t.csv
+- run0-local-1d-len1-1t.csv
+- run0-local-1d-len1-dht-1t.csv
+- run0-local-3d-1t.csv
+- run1-local-1d-1t.csv
+- run1-local-1d-len1-1t.csv
+- run1-local-1d-len1-dht-1t.csv
+- run1-local-3d-1t.csv
+run_spec:
+  populations:
+  - regime: local-1d
+    families:
+    - c2c_1d
+    - r2c_1d
+    - c2r_1d
+    - r2r_dct1
+    - r2r_dct2
+    - r2r_dct3
+    - r2r_dct4
+    - r2r_dst1
+    - r2r_dst2
+    - r2r_dst3
+    - r2r_dst4
+    - dht_1d
+    n:
+    - '63'
+    - '64'
+    - '256'
+    batch:
+    - 64
+  - regime: local-1d-len1
+    families:
+    - c2c_1d
+    - r2c_1d
+    - c2r_1d
+    - r2r_dct2
+    - r2r_dst2
+    n:
+    - '1'
+    batch:
+    - 64
+  - regime: local-1d-len1-dht
+    families:
+    - dht_1d
+    n:
+    - '1'
+    batch:
+    - 4096
+  - regime: local-3d
+    families:
+    - c2c_nd_inplace
+    - local_transpose
+    n:
+    - 32x32x32
+    - 64x64x64
+    batch:
+    - 1
+    skipped:
+    - c2c_nd_inplace/32
+    - c2c_nd_inplace/64
+    - local_transpose/32
+    - local_transpose/64
+  dtypes:
+  - f32
+  - f64
+  engines:
+  - rustfft
+  - fftw
+  aa: 2
+  covers_declared_suite: true

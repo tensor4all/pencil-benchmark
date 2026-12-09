@@ -1,0 +1,5 @@
+regime,family,dtype,order,m,n,k,batch,row,threads,total_ms,per_item_us,status,note,samples_ms,rayon_threads,vendor_threads,verify_steady_allocs,verify_steady_alloc_bytes,verify_inv_steady_allocs,verify_inv_steady_alloc_bytes
+local-1d-len1-dht,dht_1d,f32,,1,1,,4096,rustfft,1,0.000979000,0.000239014,ok,,"[0.001044000,0.000999000,0.000965000,0.000970000,0.000979000,0.000971000,0.000984000]",1,1,,,,
+local-1d-len1-dht,dht_1d,f32,,1,1,,4096,fftw,1,0.001028000,0.000250977,ok,,"[0.001077000,0.001028000,0.001017000,0.001019000,0.001018000,0.001040000,0.001041000]",1,1,,,,
+local-1d-len1-dht,dht_1d,f64,,1,1,,4096,rustfft,1,0.002089000,0.000510010,ok,,"[0.002137000,0.002106000,0.002048000,0.002086000,0.002089000,0.002065000,0.002114000]",1,1,,,,
+local-1d-len1-dht,dht_1d,f64,,1,1,,4096,fftw,1,0.002023000,0.000493896,ok,,"[0.002052000,0.002023000,0.001967000,0.002028000,0.002029000,0.002010000,0.002022000]",1,1,,,,

@@ -1,0 +1,17 @@
+regime,family,dtype,order,m,n,k,batch,row,threads,total_ms,per_item_us,status,note,samples_ms,rayon_threads,vendor_threads,verify_steady_allocs,verify_steady_alloc_bytes,verify_inv_steady_allocs,verify_inv_steady_alloc_bytes
+local-3d,c2c_nd_inplace,f32,,32,32,32,1,rustfft,1,0.000000,0.000000,ok,,,1,1,0,0,0,0
+local-3d,c2c_nd_inplace,f32,,32,32,32,1,fftw,1,,,skipped,LocalC2cNdPlan has no fftw constructor at T0,,1,1,,,,
+local-3d,local_transpose,f32,,32,32,32,1,rustfft,1,0.000000,0.000000,ok,,,1,1,0,0,0,0
+local-3d,local_transpose,f32,,32,32,32,1,fftw,1,,,skipped,array transpose is backend-independent,,1,1,,,,
+local-3d,c2c_nd_inplace,f64,,32,32,32,1,rustfft,1,0.000000,0.000000,ok,,,1,1,0,0,0,0
+local-3d,c2c_nd_inplace,f64,,32,32,32,1,fftw,1,,,skipped,LocalC2cNdPlan has no fftw constructor at T0,,1,1,,,,
+local-3d,local_transpose,f64,,32,32,32,1,rustfft,1,0.000000,0.000000,ok,,,1,1,0,0,0,0
+local-3d,local_transpose,f64,,32,32,32,1,fftw,1,,,skipped,array transpose is backend-independent,,1,1,,,,
+local-3d,c2c_nd_inplace,f32,,64,64,64,1,rustfft,1,0.000000,0.000000,ok,,,1,1,0,0,0,0
+local-3d,c2c_nd_inplace,f32,,64,64,64,1,fftw,1,,,skipped,LocalC2cNdPlan has no fftw constructor at T0,,1,1,,,,
+local-3d,local_transpose,f32,,64,64,64,1,rustfft,1,0.000000,0.000000,ok,,,1,1,0,0,0,0
+local-3d,local_transpose,f32,,64,64,64,1,fftw,1,,,skipped,array transpose is backend-independent,,1,1,,,,
+local-3d,c2c_nd_inplace,f64,,64,64,64,1,rustfft,1,0.000000,0.000000,ok,,,1,1,0,0,0,0
+local-3d,c2c_nd_inplace,f64,,64,64,64,1,fftw,1,,,skipped,LocalC2cNdPlan has no fftw constructor at T0,,1,1,,,,
+local-3d,local_transpose,f64,,64,64,64,1,rustfft,1,0.000000,0.000000,ok,,,1,1,0,0,0,0
+local-3d,local_transpose,f64,,64,64,64,1,fftw,1,,,skipped,array transpose is backend-independent,,1,1,,,,
