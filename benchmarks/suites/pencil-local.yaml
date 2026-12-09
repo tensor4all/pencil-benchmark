@@ -36,6 +36,7 @@ family_groups:
     - c2r_1d
     - r2r_dct2
     - r2r_dst2
+  local_1d_len1_dht:
     - dht_1d
   local_3d:
     - c2c_nd_inplace
@@ -68,6 +69,12 @@ runs:
         groups: [local_1d_len1]
         n: ["1"]
         batch: [64]
+      # A length-1 DHT pair takes ~1 ns per item, so batch 64 gives ~55 ns samples whose
+      # half-IQR (5-12%) is timer noise; batch 4096 gives ~1-2 us samples (half-IQR <= 2%).
+      - regime: local-1d-len1-dht
+        groups: [local_1d_len1_dht]
+        n: ["1"]
+        batch: [4096]
       - regime: local-3d
         groups: [local_3d]
         n: ["32x32x32", "64x64x64"]

@@ -171,9 +171,13 @@ jobs:
             --n 63,64,256 --batch 64 --dtype f32,f64 --rows rustfft,fftw \
             --csv /tmp/verify-local-1d.csv
           "$BIN_DIR/pbench-launch" verify --threads 1 --regime local-1d-len1 \
-            --family c2c_1d,r2c_1d,c2r_1d,r2r_dct2,r2r_dst2,dht_1d \
+            --family c2c_1d,r2c_1d,c2r_1d,r2r_dct2,r2r_dst2 \
             --n 1 --batch 64 --dtype f32,f64 --rows rustfft,fftw \
             --csv /tmp/verify-local-len1.csv
+          "$BIN_DIR/pbench-launch" verify --threads 1 --regime local-1d-len1-dht \
+            --family dht_1d \
+            --n 1 --batch 4096 --dtype f32,f64 --rows rustfft,fftw \
+            --csv /tmp/verify-local-len1-dht.csv
           "$BIN_DIR/pbench-launch" verify --threads 1 --regime local-3d \
             --family c2c_nd_inplace,local_transpose \
             --n 32x32x32,64x64x64 --batch 1 --dtype f32,f64 --rows rustfft,fftw \
