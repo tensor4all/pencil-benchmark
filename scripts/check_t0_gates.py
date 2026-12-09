@@ -196,6 +196,8 @@ def check_set_medians_file(
     try:
         got = _read_regular_bytes_nofollow(run_dir / SET_MEDIANS_FILE).decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
+        if _is_transient_checker_error(exc):
+            raise
         return [f"{label}: missing or unreadable {run_dir / SET_MEDIANS_FILE}: {exc}"]
     if got != want:
         return [f"{label}: {run_dir / SET_MEDIANS_FILE} differs from the set medians of its CSVs"]
