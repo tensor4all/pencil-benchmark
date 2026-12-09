@@ -12780,5 +12780,51 @@ class CheckT0GatesContractTests(unittest.TestCase):
             self.assertTrue(cand_pub_page.is_file())
 
 
+class SetMedianNoiseRuleTests(unittest.TestCase):
+    """pencil-benchmark#2: a minority of 15%-slow process sets must not flip the verdict."""
+
+    NOISE = {
+        "max_relative_half_iqr": 0.05,
+        "min_samples_per_process": 7,
+        "min_process_sets": 2,
+        "set_median_suites": {"pencil-distributed": 8},
+    }
+
+    def manifest(self, suite_id: str, aa: int) -> dict:
+        return {"suite_id": suite_id, "timing_policy": {"repetitions": 7}, "run_spec": {"aa": aa}}
+
+    def sets(self, slow: int, total: int = 8) -> dict:
+        return {("dist-3d", "cell"): [[1.15] * 7] * slow + [[1.0] * 7] * (total - slow)}
+
+    def noisy(self, slow: int) -> list[str]:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return CHECKER.check_noise(
+                "t", self.manifest("pencil-distributed", 8), self.sets(slow), self.NOISE
+            )
+
+    def test_flags_only_three_to_five_slow_sets_of_eight(self) -> None:
+        self.assertEqual([s for s in range(9) if self.noisy(s)], [3, 4, 5])
+
+    def test_reports_slow_sets(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            CHECKER.check_noise("t", self.manifest("pencil-distributed", 8), self.sets(1), self.NOISE)
+        self.assertIn("1/8 slow set(s)", out.getvalue())
+
+    def test_other_suites_keep_the_half_range(self) -> None:
+        sets = {("local-3d", "cell"): [[1.15] * 7, [1.0] * 7]}
+        self.assertTrue(CHECKER.check_noise("t", self.manifest("pencil-local", 2), sets, self.NOISE))
+
+    def test_rejects_too_few_sets(self) -> None:
+        with self.assertRaisesRegex(ValueError, "set_median_suites.pencil-distributed=8"):
+            CHECKER.check_noise(
+                "t", self.manifest("pencil-distributed", 2), self.sets(0, 2), self.NOISE
+            )
+
+    def test_cell_runtime(self) -> None:
+        sets = [[1.0] * 3, [1.0] * 3, [9.0] * 7]
+        self.assertEqual(CHECKER.cell_runtime_ms(sets, True), 1.0)
+        self.assertEqual(CHECKER.cell_runtime_ms(sets, False), 9.0)
+
 if __name__ == "__main__":
     unittest.main()
