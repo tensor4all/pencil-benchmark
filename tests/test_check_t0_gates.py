@@ -12822,6 +12822,10 @@ class SetMedianNoiseRuleTests(unittest.TestCase):
         (msg,) = CHECKER.check_noise("t", manifest, two, self.NOISE, busy)
         self.assertIn("outlier sets dist-3d/cell: 3/8 > 2", msg)
         self.assertIn("set2: post-run busy retry", msg)
+        all_noisy = {key: [self.NOISY_SET] * 8}
+        self.assertIsNone(json.loads(CHECKER.render_set_medians(all_noisy, 0.05, set()))["cells"]["dist-3d/cell"]["recorded_ms"])
+        (msg,) = CHECKER.check_noise("t", manifest, all_noisy, self.NOISE)
+        self.assertIn("outlier sets dist-3d/cell: 8/8 > 2", msg)
         # Slow majority is judged on the retained sets: 4 slow of 6 retained.
         slow = {key: [self.NOISY_SET] * 2 + [[1.15] * 7] * 4 + [[1.0] * 7] * 2}
         self.assertTrue(CHECKER.check_noise("t", manifest, slow, self.NOISE))
