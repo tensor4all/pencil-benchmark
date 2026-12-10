@@ -177,7 +177,8 @@ def set_median_modes(sample_lists: list[list[float]], max_rel: float, outliers: 
     when its median exceeds the fastest retained set median by more than max_rel."""
     set_medians = [statistics.median(vals) for vals in sample_lists]
     kept = [m for i, m in enumerate(set_medians) if i not in outliers]
-    limit = (1.0 + max_rel) * min(kept)
+    # All sets outliers: no retained value; check_noise reports the cell through the outlier cap.
+    limit = (1.0 + max_rel) * min(kept) if kept else math.inf
     slow = [m for m in kept if m > limit]
     fast = [m for m in kept if m <= limit]
     return {
@@ -185,11 +186,11 @@ def set_median_modes(sample_lists: list[list[float]], max_rel: float, outliers: 
             {"set": i, "median_ms": m, "outlier": outliers.get(i)} for i, m in enumerate(set_medians)
         ],
         "full_median_ms": statistics.median(set_medians),
-        "recorded_ms": statistics.median(kept),
+        "recorded_ms": statistics.median(kept) if kept else None,
         "outlier_sets": len(outliers),
         "retained_sets": len(kept),
         "slow_sets": len(slow),
-        "fast_mode_ms": statistics.median(fast),
+        "fast_mode_ms": statistics.median(fast) if fast else None,
         "slow_mode_ms": statistics.median(slow) if slow else None,
     }
 
