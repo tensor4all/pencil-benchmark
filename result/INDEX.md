@@ -6,7 +6,7 @@ this file is what the generator produces.
 Older pages (0): [HISTORY.md](HISTORY.md).
 
 - Reference revision (`pins/pencil-rs.rev`): `26c11b0275b19c76314bd4e845537907de28d997`
-- Newest recorded run: `2026-12-09T05:55:01.598797Z`
+- Newest recorded run: `2026-12-09T18:08:00.085510Z`
 - Every page below is one `(suite, hardware profile, revision, vendor arm)` and carries
   its commit, its hardware and the vendor library it linked itself.
 
@@ -18,7 +18,7 @@ rather than being implied by the other arm's page.
 
 | suite | profile | vendor | revision | version | date | coverage | status | page |
 |---|---|---|---|---|---|---|---|---|
-| `pencil-distributed` | `xeon6226r-cpu` (optional) | - | - | - | - | - | missing | - |
+| `pencil-distributed` | `xeon6226r-cpu` (optional) | - | `26c11b0275b1` | - | 2026-12-09 | full | current | [result/xeon6226r-cpu/pencil-distributed/26c11b0275b1-timing-v2.md](xeon6226r-cpu/pencil-distributed/26c11b0275b1-timing-v2.md) |
 | `pencil-local` | `xeon6226r-cpu` (optional) | - | `26c11b0275b1` | - | 2026-12-09 | full | current | [result/xeon6226r-cpu/pencil-local/26c11b0275b1-timing-v2.md](xeon6226r-cpu/pencil-local/26c11b0275b1-timing-v2.md) |
 
 `missing` is a normal cell, not an error: the campaign is not run on every

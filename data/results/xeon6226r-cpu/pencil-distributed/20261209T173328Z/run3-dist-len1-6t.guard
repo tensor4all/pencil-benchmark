@@ -1,0 +1,2 @@
+pinned.sh: cpus=16-21 idle_window=3s max_busy=0.05 retries=3
+pinned.sh: cpus 16-21 idle before and after (attempt 1)

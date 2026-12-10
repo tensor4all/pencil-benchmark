@@ -7,7 +7,7 @@ Every page not selected for the index's Cells table, newest first and grouped by
 revisions it measured. The current pages are in [INDEX.md](INDEX.md).
 
 - Reference revision (`pins/pencil-rs.rev`): `26c11b0275b19c76314bd4e845537907de28d997`
-- Newest recorded run: `2026-12-09T05:55:01.598797Z`
+- Newest recorded run: `2026-12-09T18:08:00.085510Z`
 - Every page below is one `(suite, hardware profile, revision, vendor arm)` and carries
   its commit, its hardware and the vendor library it linked itself.
 
