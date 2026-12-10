@@ -12809,34 +12809,68 @@ class SetMedianNoiseRuleTests(unittest.TestCase):
 
     def test_reports_both_modes(self) -> None:
         (msg,) = self.noisy(6)
-        self.assertIn("6/8 slow set(s), fast mode 1.000000 ms, slow mode 1.150000 ms", msg)
+        self.assertIn("6/8 slow retained set(s), fast mode 1.000000 ms, slow mode 1.150000 ms", msg)
+
+    NOISY_SET = [1.0, 1.0, 1.3, 1.0, 1.3, 1.0, 1.3]  # relative half-IQR 0.15
+
+    def test_outlier_sets_are_excluded_up_to_two(self) -> None:
+        manifest = self.manifest("pencil-distributed", 8)
+        key = ("dist-3d", "cell")
+        two = {key: [self.NOISY_SET] * 2 + [[1.0] * 7] * 6}
+        self.assertEqual(CHECKER.check_noise("t", manifest, two, self.NOISE), [])
+        busy = {(2, "dist-3d", "cell")}
+        (msg,) = CHECKER.check_noise("t", manifest, two, self.NOISE, busy)
+        self.assertIn("outlier sets dist-3d/cell: 3/8 > 2", msg)
+        self.assertIn("set2: post-run busy retry", msg)
+        # Slow majority is judged on the retained sets: 4 slow of 6 retained.
+        slow = {key: [self.NOISY_SET] * 2 + [[1.15] * 7] * 4 + [[1.0] * 7] * 2}
+        self.assertTrue(CHECKER.check_noise("t", manifest, slow, self.NOISE))
 
     def test_set_medians_artifact(self) -> None:
-        sets = [[1.0] * 7] * 6 + [[1.15] * 7] * 2
-        doc = json.loads(CHECKER.render_set_medians({("dist-3d", "cell"): sets}, 0.05))
+        key = ("dist-3d", "cell")
+        sets = [self.NOISY_SET] + [[1.0] * 7] * 5 + [[1.15] * 7] * 2
+        busy = {(6, "dist-3d", "cell")}
+        doc = json.loads(CHECKER.render_set_medians({key: sets}, 0.05, busy))
+        self.assertEqual((doc["excluded_sets"], doc["max_outlier_sets"]), (2, 2))
         cell = doc["cells"]["dist-3d/cell"]
-        self.assertEqual(cell["set_medians_ms"][7], {"set": 7, "median_ms": 1.15})
+        self.assertEqual(cell["set_medians_ms"][0], {"set": 0, "median_ms": 1.0, "outlier": "relative_half_iqr=0.1500"})
+        self.assertEqual(cell["set_medians_ms"][6]["outlier"], "post-run busy retry")
+        self.assertIsNone(cell["set_medians_ms"][7]["outlier"])
         self.assertEqual(
-            (cell["recorded_ms"], cell["slow_sets"], cell["fast_mode_ms"], cell["slow_mode_ms"]),
-            (1.0, 2, 1.0, 1.15),
+            (cell["full_median_ms"], cell["recorded_ms"], cell["outlier_sets"], cell["retained_sets"], cell["slow_sets"]),
+            (1.0, 1.0, 2, 6, 1),
         )
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = pathlib.Path(tmp)
             manifest = self.manifest("pencil-distributed", 8)
-            args = (manifest, {("dist-3d", "cell"): sets}, self.NOISE)
+            args = (manifest, {key: sets}, self.NOISE, busy)
             self.assertIn("missing", CHECKER.check_set_medians_file("b", run_dir, *args)[0])
             (run_dir / CHECKER.SET_MEDIANS_FILE).write_text(
-                CHECKER.render_set_medians(args[1], 0.05), encoding="utf-8"
+                CHECKER.render_set_medians(args[1], 0.05, busy), encoding="utf-8"
             )
             self.assertEqual(CHECKER.check_set_medians_file("b", run_dir, *args), [])
+            self.assertIn("differs", CHECKER.check_set_medians_file("b", run_dir, *args[:3], set())[0])
             (run_dir / CHECKER.SET_MEDIANS_FILE).write_text("{}\n", encoding="utf-8")
             self.assertIn("differs", CHECKER.check_set_medians_file("b", run_dir, *args)[0])
-            local = (self.manifest("pencil-local", 2), args[1], self.NOISE)
+            local = (self.manifest("pencil-local", 2), args[1], self.NOISE, busy)
             self.assertEqual(CHECKER.check_set_medians_file("b", run_dir, *local), [])
             eio = OSError(errno.EIO, "simulated EIO")
             with unittest.mock.patch.object(CHECKER, "_read_regular_bytes_nofollow", side_effect=eio):
                 with self.assertRaises(OSError):  # left to evaluate() as VERDICT: ERROR
                     CHECKER.check_set_medians_file("b", run_dir, *args)
+
+    def test_busy_retry_sets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = pathlib.Path(tmp)
+            (run_dir / "run6-dist-rank9-1t.guard").write_text("cpus 16 busy after run (attempt 1); discarding it\n")
+            (run_dir / "run1-dist-3d-4t.guard").write_text("cpus 16-19 idle before and after (attempt 1)\n")
+            (run_dir / "gates-dist-3d-4t.guard").write_text("busy after run\n")
+            manifest = {"guards": {"logs": ["run6-dist-rank9-1t.guard", "run1-dist-3d-4t.guard", "gates-dist-3d-4t.guard"]}}
+            self.assertEqual(CHECKER.busy_retry_sets("b", run_dir, manifest), {(6, "dist-rank9", "1")})
+            gmeta = {"guard_logs": []}
+            self.assertEqual(len(CHECKER.collect_post_run_busy_retries("b", run_dir, manifest, gmeta)), 2)
+            (msg,) = CHECKER.collect_post_run_busy_retries("b", run_dir, manifest, gmeta, skip_timed=True)
+            self.assertIn("gates-dist-3d-4t.guard", msg)
 
     def test_other_suites_keep_the_half_range(self) -> None:
         sets = {("local-3d", "cell"): [[1.15] * 7, [1.0] * 7]}
@@ -12850,8 +12884,9 @@ class SetMedianNoiseRuleTests(unittest.TestCase):
 
     def test_cell_runtime(self) -> None:
         sets = [[1.0] * 3, [1.0] * 3, [9.0] * 7]
-        self.assertEqual(CHECKER.cell_runtime_ms(sets, True), 1.0)
-        self.assertEqual(CHECKER.cell_runtime_ms(sets, False), 9.0)
+        self.assertEqual(CHECKER.cell_runtime_ms(sets, {}), 1.0)
+        self.assertEqual(CHECKER.cell_runtime_ms(sets, None), 9.0)
+        self.assertEqual(CHECKER.cell_runtime_ms(sets, {0: "x", 1: "x"}), 9.0)
 
 if __name__ == "__main__":
     unittest.main()
