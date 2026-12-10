@@ -40,7 +40,9 @@ noise_disqualification:
   # The cell value is the median of the per-set medians, and the cross-set gate is the
   # relative half-IQR of those set medians instead of the half-range, so a minority of
   # slow sets (ASLR-dependent fftw R2R layouts) does not flip the verdict; a slow majority is
-  # INCONCLUSIVE, and set-medians.json records each set median and both mode medians. 8, not 7:
+  # INCONCLUSIVE, and set-medians.json records each set median and both mode medians. A set
+  # with its own half-IQR > max or a timed busy retry is an outlier set and is excluded from
+  # the cell; more than 2 per cell, or outliers in both runs of a pair, is INCONCLUSIVE. 8, not 7:
   # campaign_toolkit v2 needs aa to be a multiple of the engine count (rustfft, fftw).
   set_median_suites:
     pencil-distributed: 8

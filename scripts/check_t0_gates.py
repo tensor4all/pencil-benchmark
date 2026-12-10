@@ -139,34 +139,104 @@ def set_median_min_sets(noise_cfg: dict, manifest: dict) -> int | None:
     return (noise_cfg.get("set_median_suites") or {}).get(manifest.get("suite_id"))
 
 
-def cell_runtime_ms(sample_lists: list[list[float]], set_median_rule: bool) -> float:
-    if set_median_rule:
-        return statistics.median(statistics.median(vals) for vals in sample_lists)
+def cell_runtime_ms(sample_lists: list[list[float]], outliers: dict[int, str] | None) -> float:
+    """Pooled median, or (set-median suites) the median of the retained set medians."""
+    if outliers is not None:
+        return statistics.median(
+            statistics.median(vals) for i, vals in enumerate(sample_lists) if i not in outliers
+        )
     return statistics.median(v for vals in sample_lists for v in vals)
 
 
 SET_MEDIANS_FILE = "set-medians.json"
+# pencil-benchmark#2: a cell with more outlier sets than this (of >= 8) is INCONCLUSIVE.
+MAX_OUTLIER_SETS = 2
+TIMED_GUARD_RE = re.compile(r"run(\d+)-(.+)-(\d+)t\.guard")
 
 
-def set_median_modes(sample_lists: list[list[float]], max_rel: float) -> dict:
-    """Per-set medians and the fast/slow split. A set is slow when its median exceeds the
-    fastest set median by more than max_rel."""
+def cell_outliers(
+    key: tuple[str, ...], sample_lists: list[list[float]], busy: set[tuple[int, str, str]], max_rel: float
+) -> dict[int, str]:
+    """Outlier sets of one cell and why: own relative half-IQR > max_rel, or a post-run busy
+    retry in that set's timed guard log. Identical for T0 and candidates; no manual exclusion."""
+    out: dict[int, str] = {}
+    for i, vals in enumerate(sample_lists):
+        reasons = []
+        r_hiqr = relative_half_iqr(vals)
+        if r_hiqr > max_rel:
+            reasons.append(f"relative_half_iqr={r_hiqr:.4f}")
+        if (i, key[0], key[-1]) in busy:
+            reasons.append("post-run busy retry")
+        if reasons:
+            out[i] = ", ".join(reasons)
+    return out
+
+
+def set_median_modes(sample_lists: list[list[float]], max_rel: float, outliers: dict[int, str]) -> dict:
+    """Per-set medians and the fast/slow split of the retained (non-outlier) sets. A set is slow
+    when its median exceeds the fastest retained set median by more than max_rel."""
     set_medians = [statistics.median(vals) for vals in sample_lists]
-    limit = (1.0 + max_rel) * min(set_medians)
-    slow = [m for m in set_medians if m > limit]
-    fast = [m for m in set_medians if m <= limit]
+    kept = [m for i, m in enumerate(set_medians) if i not in outliers]
+    limit = (1.0 + max_rel) * min(kept)
+    slow = [m for m in kept if m > limit]
+    fast = [m for m in kept if m <= limit]
     return {
-        "set_medians_ms": [{"set": i, "median_ms": m} for i, m in enumerate(set_medians)],
-        "recorded_ms": statistics.median(set_medians),
+        "set_medians_ms": [
+            {"set": i, "median_ms": m, "outlier": outliers.get(i)} for i, m in enumerate(set_medians)
+        ],
+        "full_median_ms": statistics.median(set_medians),
+        "recorded_ms": statistics.median(kept),
+        "outlier_sets": len(outliers),
+        "retained_sets": len(kept),
         "slow_sets": len(slow),
         "fast_mode_ms": statistics.median(fast),
         "slow_mode_ms": statistics.median(slow) if slow else None,
     }
 
 
-def render_set_medians(per_cell_sets: dict[tuple[str, ...], list[list[float]]], max_rel: float) -> str:
-    cells = {canonical_key(k): set_median_modes(v, max_rel) for k, v in per_cell_sets.items()}
-    return json.dumps({"max_relative_half_iqr": max_rel, "cells": cells}, indent=1, sort_keys=True) + "\n"
+def render_set_medians(
+    per_cell_sets: dict[tuple[str, ...], list[list[float]]], max_rel: float, busy: set[tuple[int, str, str]]
+) -> str:
+    cells = {
+        canonical_key(k): set_median_modes(v, max_rel, cell_outliers(k, v, busy, max_rel))
+        for k, v in per_cell_sets.items()
+    }
+    doc = {
+        "max_relative_half_iqr": max_rel,
+        "max_outlier_sets": MAX_OUTLIER_SETS,
+        "excluded_sets": sum(c["outlier_sets"] for c in cells.values()),
+        "cells": cells,
+    }
+    return json.dumps(doc, indent=1, sort_keys=True) + "\n"
+
+
+def _guard_text(label: str, run_dir: pathlib.Path, gname: str, evidence_blobs: dict[str, bytes] | None) -> str:
+    if evidence_blobs is not None:
+        if gname not in evidence_blobs:
+            raise ValueError(f"{label}: missing preloaded guard log {run_dir / gname}")
+        raw_gbytes = evidence_blobs[gname]
+    else:
+        try:
+            raw_gbytes = _read_regular_bytes_nofollow(run_dir / gname)
+        except OSError as exc:
+            raise ValueError(f"{label}: missing or non-regular guard log {run_dir / gname}: {exc}") from exc
+    return raw_gbytes.decode("utf-8", errors="replace")
+
+
+def _is_busy_retry(gtext: str) -> bool:
+    return "busy after run" in gtext or "discarding it" in gtext
+
+
+def busy_retry_sets(
+    label: str, run_dir: pathlib.Path, manifest: dict, evidence_blobs: dict[str, bytes] | None = None
+) -> set[tuple[int, str, str]]:
+    """(set, regime, threads) of every timed run<set>-<regime>-<threads>t.guard with a post-run busy retry."""
+    busy: set[tuple[int, str, str]] = set()
+    for gname in (manifest.get("guards") or {}).get("logs") or []:
+        m = TIMED_GUARD_RE.fullmatch(str(gname))
+        if m and _is_busy_retry(_guard_text(label, run_dir, str(gname), evidence_blobs)):
+            busy.add((int(m.group(1)), m.group(2), m.group(3)))
+    return busy
 
 
 def write_set_medians(run_dir: pathlib.Path, repo_root: pathlib.Path, gates_yaml: pathlib.Path) -> bool:
@@ -178,7 +248,8 @@ def write_set_medians(run_dir: pathlib.Path, repo_root: pathlib.Path, gates_yaml
     )
     if set_median_min_sets(noise_cfg, manifest) is None:
         return False
-    text = render_set_medians(per_cell_sets, float(noise_cfg["max_relative_half_iqr"]))
+    busy = busy_retry_sets("run", run_dir, manifest)
+    text = render_set_medians(per_cell_sets, float(noise_cfg["max_relative_half_iqr"]), busy)
     (run_dir / SET_MEDIANS_FILE).write_text(text, encoding="utf-8")
     return True
 
@@ -189,10 +260,11 @@ def check_set_medians_file(
     manifest: dict,
     per_cell_sets: dict[tuple[str, ...], list[list[float]]],
     noise_cfg: dict,
+    busy: set[tuple[int, str, str]],
 ) -> list[str]:
     if set_median_min_sets(noise_cfg, manifest) is None:
         return []
-    want = render_set_medians(per_cell_sets, float(noise_cfg["max_relative_half_iqr"]))
+    want = render_set_medians(per_cell_sets, float(noise_cfg["max_relative_half_iqr"]), busy)
     try:
         got = _read_regular_bytes_nofollow(run_dir / SET_MEDIANS_FILE).decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -2483,6 +2555,7 @@ def check_noise(
     manifest: dict,
     per_cell_sets: dict[tuple[str, ...], list[list[float]]],
     noise_cfg: dict,
+    busy: set[tuple[int, str, str]] = frozenset(),
 ) -> list[str]:
     max_rel = float(noise_cfg["max_relative_half_iqr"])
     min_samples = int(noise_cfg["min_samples_per_process"])
@@ -2503,6 +2576,29 @@ def check_noise(
     noisy: list[str] = []
     for key in sorted(per_cell_sets):
         sample_lists = per_cell_sets[key]
+        if set_median_sets is not None:
+            # Outlier sets (isolated noisy rows, busy retries) are excluded from the cell, up to
+            # MAX_OUTLIER_SETS. On the retained sets, a split near the median or a slow majority
+            # (the recorded value is then the slow mode) is INCONCLUSIVE.
+            outliers = cell_outliers(key, sample_lists, busy, max_rel)
+            if len(outliers) > MAX_OUTLIER_SETS:
+                noisy.append(
+                    f"{label} outlier sets {canonical_key(key)}: {len(outliers)}/{sets} > {MAX_OUTLIER_SETS} ("
+                    + "; ".join(f"set{i}: {r}" for i, r in sorted(outliers.items()))
+                    + ")"
+                )
+                continue
+            kept = [statistics.median(v) for i, v in enumerate(sample_lists) if i not in outliers]
+            cross_spread = relative_half_iqr(kept)
+            modes = set_median_modes(sample_lists, max_rel, outliers)
+            slow = modes["slow_sets"]
+            if cross_spread > max_rel or 2 * slow > len(kept):
+                noisy.append(
+                    f"{label} cross-set {canonical_key(key)}: set_median_half_iqr={cross_spread:.4f} "
+                    f"(max {max_rel:.4f}), {slow}/{len(kept)} slow retained set(s), fast mode "
+                    f"{modes['fast_mode_ms']:.6f} ms, slow mode {modes['slow_mode_ms'] or 0.0:.6f} ms"
+                )
+            continue
         for set_idx, vals in enumerate(sample_lists):
             r_hiqr = relative_half_iqr(vals)
             if r_hiqr > max_rel:
@@ -2511,19 +2607,6 @@ def check_noise(
                 )
         set_medians = [statistics.median(vals) for vals in sample_lists]
         med_of_meds = statistics.median(set_medians)
-        if set_median_sets is not None:
-            # A minority of slow sets (ASLR layouts) is tolerated. A split near the median, or a
-            # slow majority (the recorded value is then the slow mode), is INCONCLUSIVE.
-            cross_spread = relative_half_iqr(set_medians)
-            modes = set_median_modes(sample_lists, max_rel)
-            slow = modes["slow_sets"]
-            if cross_spread > max_rel or 2 * slow > sets:
-                noisy.append(
-                    f"{label} cross-set {canonical_key(key)}: set_median_half_iqr={cross_spread:.4f} "
-                    f"(max {max_rel:.4f}), {slow}/{sets} slow set(s), fast mode "
-                    f"{modes['fast_mode_ms']:.6f} ms, slow mode {modes['slow_mode_ms'] or 0.0:.6f} ms"
-                )
-            continue
         cross_spread = (max(set_medians) - min(set_medians)) / (2.0 * med_of_meds)
         if cross_spread > max_rel:
             noisy.append(
@@ -3024,6 +3107,7 @@ def collect_post_run_busy_retries(
     gates_meta: dict,
     *,
     evidence_blobs: dict[str, bytes] | None = None,
+    skip_timed: bool = False,
 ) -> list[str]:
     guard_names = sorted(
         {
@@ -3033,19 +3117,9 @@ def collect_post_run_busy_retries(
     )
     violations: list[str] = []
     for gname in guard_names:
-        if evidence_blobs is not None:
-            if gname not in evidence_blobs:
-                raise ValueError(f"{label}: missing preloaded guard log {run_dir / gname}")
-            raw_gbytes = evidence_blobs[gname]
-        else:
-            try:
-                raw_gbytes = _read_regular_bytes_nofollow(run_dir / gname)
-            except OSError as exc:
-                raise ValueError(
-                    f"{label}: missing or non-regular guard log {run_dir / gname}: {exc}"
-                ) from exc
-        gtext = raw_gbytes.decode("utf-8", errors="replace")
-        if "busy after run" in gtext or "discarding it" in gtext:
+        if skip_timed and TIMED_GUARD_RE.fullmatch(gname):
+            continue  # set-median suites: a busy timed set is an outlier set (check_noise)
+        if _is_busy_retry(_guard_text(label, run_dir, gname, evidence_blobs)):
             violations.append(
                 f"{label} guard {gname}: post-run CPU busy violation triggered selective set retry"
             )
@@ -3350,20 +3424,42 @@ def _evaluate_impl(
         max_paired_age_hours,
         repo_root=root,
     )
+    set_median_rule = set_median_min_sets(noise_cfg, cand_manifest) is not None
+    max_rel = float(noise_cfg["max_relative_half_iqr"])
+    try:
+        base_busy = busy_retry_sets("baseline", pinned_base_dir, base_manifest, base_evidence_blobs)
+        cand_busy = (
+            base_busy
+            if pinned_cand_dir == pinned_base_dir
+            else busy_retry_sets("candidate", pinned_cand_dir, cand_manifest, cand_evidence_blobs)
+        )
+    except Exception as exc:  # noqa: BLE001
+        if _is_transient_checker_error(exc):
+            return 3, [f"checker execution error: {exc}", "VERDICT: ERROR"]
+        return 1, [f"validation error: {exc}", "VERDICT: FAIL"]
     comp_errs.extend(
-        check_set_medians_file("baseline", pinned_base_dir, base_manifest, base_sets, noise_cfg)
+        check_set_medians_file("baseline", pinned_base_dir, base_manifest, base_sets, noise_cfg, base_busy)
     )
     if pinned_cand_dir != pinned_base_dir:
         comp_errs.extend(
-            check_set_medians_file("candidate", pinned_cand_dir, cand_manifest, cand_sets, noise_cfg)
+            check_set_medians_file(
+                "candidate", pinned_cand_dir, cand_manifest, cand_sets, noise_cfg, cand_busy
+            )
         )
     if comp_errs:
         return 1, [*comp_errs, "VERDICT: FAIL"]
 
     noisy: list[str] = []
     try:
-        noisy.extend(check_noise("baseline", base_manifest, base_sets, noise_cfg))
-        noisy.extend(check_noise("candidate", cand_manifest, cand_sets, noise_cfg))
+        noisy.extend(check_noise("baseline", base_manifest, base_sets, noise_cfg, base_busy))
+        noisy.extend(check_noise("candidate", cand_manifest, cand_sets, noise_cfg, cand_busy))
+        if set_median_rule and pinned_cand_dir != pinned_base_dir:
+            # Repeated outliers are a property of the cell, not of the run (pencil-benchmark#2).
+            for key in sorted(set(base_sets) & set(cand_sets)):
+                if cell_outliers(key, base_sets[key], base_busy, max_rel) and cell_outliers(
+                    key, cand_sets[key], cand_busy, max_rel
+                ):
+                    noisy.append(f"repeated outlier cell {canonical_key(key)}: outlier sets in both baseline and candidate")
         if noise_cfg.get("disqualify_on_post_run_busy_retry") is True:
             noisy.extend(
                 collect_post_run_busy_retries(
@@ -3372,6 +3468,7 @@ def _evaluate_impl(
                     base_manifest,
                     base_gmeta,
                     evidence_blobs=base_evidence_blobs,
+                    skip_timed=set_median_rule,
                 )
             )
             if pinned_cand_dir != pinned_base_dir:
@@ -3382,6 +3479,7 @@ def _evaluate_impl(
                         cand_manifest,
                         cand_gmeta,
                         evidence_blobs=cand_evidence_blobs,
+                        skip_timed=set_median_rule,
                     )
                 )
     except Exception as exc:  # noqa: BLE001
@@ -3545,10 +3643,13 @@ def _evaluate_impl(
     tiny_regimes = set(thresh.get("tiny_edge_regimes") or [])
     tiny_slack_ms = float(thresh["tiny_cell_abs_slack_ms"])
 
-    set_median_rule = set_median_min_sets(noise_cfg, cand_manifest) is not None
     for key in sorted(set(base_sets) & set(cand_sets)):
-        base_med = cell_runtime_ms(base_sets[key], set_median_rule)
-        cand_med = cell_runtime_ms(cand_sets[key], set_median_rule)
+        base_med = cell_runtime_ms(
+            base_sets[key], cell_outliers(key, base_sets[key], base_busy, max_rel) if set_median_rule else None
+        )
+        cand_med = cell_runtime_ms(
+            cand_sets[key], cell_outliers(key, cand_sets[key], cand_busy, max_rel) if set_median_rule else None
+        )
         if key[0] in tiny_regimes:
             limit_ms = max(max_rt_ratio * base_med, base_med + tiny_slack_ms)
         else:
