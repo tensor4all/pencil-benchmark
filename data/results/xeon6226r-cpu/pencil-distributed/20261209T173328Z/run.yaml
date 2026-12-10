@@ -1,0 +1,398 @@
+schema_version: 1
+target_profile: xeon6226r-cpu
+suite_id: pencil-distributed
+suite_file: benchmarks/suites/pencil-distributed.yaml
+suite_sha256: af344b45843f6f6559155133ee933935706e1ad109b3866579f7049cbb3d3c65
+timestamp: '2026-12-09T18:08:00.085510Z'
+command: scripts/record_run.py xeon6226r-cpu pencil-distributed --no-publish --aa
+  8
+library:
+  url: https://github.com/tensor4all/pencil-rs
+  commit: 26c11b0275b19c76314bd4e845537907de28d997
+  dirty: false
+  features: []
+  measured_path: /tmp/t4a-src/pb-issue2/extern/pencil-rs
+  version: null
+harness:
+  commit: 8be6f197ac4903ee14a9fd18b8ad8c397519f821
+  dirty: false
+  outputs_dirty: false
+  excluded_outputs:
+  - data/results
+  - result
+  excluded_sibling_outputs: []
+toolkit:
+  commit: 6f2135c9f706b75732a67ed9801458604cf7f6b3
+  dirty: false
+  measured_path: /tmp/t4a-src/campaign-toolkit
+verification_files:
+- verify-dist-3d-1t.csv
+- verify-dist-3d-4t.csv
+- verify-dist-3d-6t.csv
+- verify-dist-len1-1t.csv
+- verify-dist-len1-4t.csv
+- verify-dist-len1-6t.csv
+- verify-dist-rank9-1t.csv
+- verify-dist-rank9-4t.csv
+- verify-dist-rank9-6t.csv
+binary:
+  path: /tmp/t4a-src/pb-issue2/target/pencil-rev/26c11b0275b1/builds/unpaired.LY9DsU/bin/pbench-launch
+  sha256: fed6a70153625c27c65e6f8045ca9df5202e5a3d4a05b4249c969b89be15dc8a
+host:
+  power:
+    intel_no_turbo: '1'
+    governor: schedutil
+    scaling_max_freq_khz: '2900000'
+    smt:
+      active: '0'
+      control: notsupported
+  numa:
+    nodes: 2
+    cpulists:
+      '0': 0-15
+      '1': 16-31
+    balancing: '1'
+  role: development
+  hostname: shimanto
+  cpu: Intel(R) Xeon(R) Gold 6226R CPU @ 2.90GHz
+  os: Linux 7.0.0-43-generic
+  arch: x86_64
+  logical_cpus: 32
+  l3: 44 MiB (2 instances)
+  l3_domains: '22 MiB shared per 16-core socket: 0-15, 16-31'
+  notes: 2x Intel Xeon Gold 6226R @ 2.90 GHz, 32 physical / 32 logical cores (1 thread
+    per core, no SMT), 2 NUMA nodes of 16 cores each (node 0 = CPUs 0-15, node 1 =
+    CPUs 16-31), 22 MiB L3 shared per 16-core socket. Measured 1, 4, and 6 process/thread
+    rows are placed inside NUMA node 1 (CPUs 16, 16-19, 16-21) by pinned.sh (`taskset
+    -c`), while the observing side stays on NUMA node 0 (CPUs 0-15) in a separate
+    L3 and NUMA domain.
+build:
+  toolchain:
+    rustc: 'rustc 1.98.1 (48a229cea 2026-09-01)
+
+      binary: rustc
+
+      commit-hash: 48a229ceaefd4985c50990b14116b6d856af0985
+
+      commit-date: 2026-09-01
+
+      host: x86_64-unknown-linux-gnu
+
+      release: 1.98.1
+
+      LLVM version: 22.1.8
+
+      '
+    rustc_release: 1.98.1
+    rustflags: null
+    target_cpu: null
+threads:
+  counts:
+  - 1
+  - 4
+  - 6
+  cpu_sets:
+    '1': '16'
+    '4': 16-19
+    '6': 16-21
+  pinned: true
+  allocation:
+    source: Cpus_allowed_list of /proc/self/status, read inside the measured process
+      (the harness's <csv>.affinity sidecar)
+    required_placement: declared
+    ok: true
+    rows:
+      '1':
+        placement: declared
+        declared: '16'
+        recorded: '16'
+        recorded_count: 1
+        nodes: 0/1
+        cells: 27
+        matches_declaration: true
+        symmetric: true
+        problems: []
+      '4':
+        placement: declared
+        declared: 16-19
+        recorded: 16-19
+        recorded_count: 4
+        nodes: 0/4
+        cells: 27
+        matches_declaration: true
+        symmetric: true
+        problems: []
+      '6':
+        placement: declared
+        declared: 16-21
+        recorded: 16-21
+        recorded_count: 6
+        nodes: 0/6
+        cells: 27
+        matches_declaration: true
+        symmetric: true
+        problems: []
+  observer:
+    affinity: 0-15
+    free_cpus: 0-15
+    source: os.sched_getaffinity(0) in the recording process
+  env:
+    RAYON_NUM_THREADS: null
+    OMP_NUM_THREADS: null
+  note: the vendor's budget is set by the harness from the row's thread count and
+    read back before each measurement; these variables were removed from the measured
+    process's environment so it cannot inherit a different one
+timing_policy:
+  version: 2
+  minimum_untimed_priming_ms: 250
+  statistic: median
+  row_rotation_step: 1
+  repetitions: 7
+  notes: descriptive process medians under a rotating engine-order schedule; raw samples
+    and the verification census are retained
+guards:
+  idle_window_seconds: 3
+  max_busy_percent: 5.0
+  attempts: 3
+  sibling_aware: true
+  logs:
+  - run0-dist-3d-1t.guard
+  - run0-dist-3d-4t.guard
+  - run0-dist-3d-6t.guard
+  - run0-dist-len1-1t.guard
+  - run0-dist-len1-4t.guard
+  - run0-dist-len1-6t.guard
+  - run0-dist-rank9-1t.guard
+  - run0-dist-rank9-4t.guard
+  - run0-dist-rank9-6t.guard
+  - run1-dist-3d-1t.guard
+  - run1-dist-3d-4t.guard
+  - run1-dist-3d-6t.guard
+  - run1-dist-len1-1t.guard
+  - run1-dist-len1-4t.guard
+  - run1-dist-len1-6t.guard
+  - run1-dist-rank9-1t.guard
+  - run1-dist-rank9-4t.guard
+  - run1-dist-rank9-6t.guard
+  - run2-dist-3d-1t.guard
+  - run2-dist-3d-4t.guard
+  - run2-dist-3d-6t.guard
+  - run2-dist-len1-1t.guard
+  - run2-dist-len1-4t.guard
+  - run2-dist-len1-6t.guard
+  - run2-dist-rank9-1t.guard
+  - run2-dist-rank9-4t.guard
+  - run2-dist-rank9-6t.guard
+  - run3-dist-3d-1t.guard
+  - run3-dist-3d-4t.guard
+  - run3-dist-3d-6t.guard
+  - run3-dist-len1-1t.guard
+  - run3-dist-len1-4t.guard
+  - run3-dist-len1-6t.guard
+  - run3-dist-rank9-1t.guard
+  - run3-dist-rank9-4t.guard
+  - run3-dist-rank9-6t.guard
+  - run4-dist-3d-1t.guard
+  - run4-dist-3d-4t.guard
+  - run4-dist-3d-6t.guard
+  - run4-dist-len1-1t.guard
+  - run4-dist-len1-4t.guard
+  - run4-dist-len1-6t.guard
+  - run4-dist-rank9-1t.guard
+  - run4-dist-rank9-4t.guard
+  - run4-dist-rank9-6t.guard
+  - run5-dist-3d-1t.guard
+  - run5-dist-3d-4t.guard
+  - run5-dist-3d-6t.guard
+  - run5-dist-len1-1t.guard
+  - run5-dist-len1-4t.guard
+  - run5-dist-len1-6t.guard
+  - run5-dist-rank9-1t.guard
+  - run5-dist-rank9-4t.guard
+  - run5-dist-rank9-6t.guard
+  - run6-dist-3d-1t.guard
+  - run6-dist-3d-4t.guard
+  - run6-dist-3d-6t.guard
+  - run6-dist-len1-1t.guard
+  - run6-dist-len1-4t.guard
+  - run6-dist-len1-6t.guard
+  - run6-dist-rank9-1t.guard
+  - run6-dist-rank9-4t.guard
+  - run6-dist-rank9-6t.guard
+  - run7-dist-3d-1t.guard
+  - run7-dist-3d-4t.guard
+  - run7-dist-3d-6t.guard
+  - run7-dist-len1-1t.guard
+  - run7-dist-len1-4t.guard
+  - run7-dist-len1-6t.guard
+  - run7-dist-rank9-1t.guard
+  - run7-dist-rank9-4t.guard
+  - run7-dist-rank9-6t.guard
+  - verify-dist-3d-1t.guard
+  - verify-dist-3d-4t.guard
+  - verify-dist-3d-6t.guard
+  - verify-dist-len1-1t.guard
+  - verify-dist-len1-4t.guard
+  - verify-dist-len1-6t.guard
+  - verify-dist-rank9-1t.guard
+  - verify-dist-rank9-4t.guard
+  - verify-dist-rank9-6t.guard
+providers:
+- name: pencil-rs
+  version: null
+  commit: null
+  path: null
+  note: the provider in the measured revision; see library above
+- name: num-complex
+  version: 0.4.6
+  commit: null
+  path: null
+  note: linked dependency of the measured provider; source registry+https://github.com/rust-lang/crates.io-index
+- name: realfft
+  version: 3.5.0
+  commit: null
+  path: null
+  note: linked dependency of the measured provider; source registry+https://github.com/rust-lang/crates.io-index
+- name: rustfft
+  version: 6.4.1
+  commit: null
+  path: null
+  note: linked dependency of the measured provider; source registry+https://github.com/rust-lang/crates.io-index
+invalidated_by:
+- crates/pencil-array/**
+- crates/pencil-fft/**
+- crates/pencil-fftw/**
+- Cargo.toml
+- Cargo.lock
+result_files:
+- run0-dist-3d-1t.csv
+- run0-dist-3d-4t.csv
+- run0-dist-3d-6t.csv
+- run0-dist-len1-1t.csv
+- run0-dist-len1-4t.csv
+- run0-dist-len1-6t.csv
+- run0-dist-rank9-1t.csv
+- run0-dist-rank9-4t.csv
+- run0-dist-rank9-6t.csv
+- run1-dist-3d-1t.csv
+- run1-dist-3d-4t.csv
+- run1-dist-3d-6t.csv
+- run1-dist-len1-1t.csv
+- run1-dist-len1-4t.csv
+- run1-dist-len1-6t.csv
+- run1-dist-rank9-1t.csv
+- run1-dist-rank9-4t.csv
+- run1-dist-rank9-6t.csv
+- run2-dist-3d-1t.csv
+- run2-dist-3d-4t.csv
+- run2-dist-3d-6t.csv
+- run2-dist-len1-1t.csv
+- run2-dist-len1-4t.csv
+- run2-dist-len1-6t.csv
+- run2-dist-rank9-1t.csv
+- run2-dist-rank9-4t.csv
+- run2-dist-rank9-6t.csv
+- run3-dist-3d-1t.csv
+- run3-dist-3d-4t.csv
+- run3-dist-3d-6t.csv
+- run3-dist-len1-1t.csv
+- run3-dist-len1-4t.csv
+- run3-dist-len1-6t.csv
+- run3-dist-rank9-1t.csv
+- run3-dist-rank9-4t.csv
+- run3-dist-rank9-6t.csv
+- run4-dist-3d-1t.csv
+- run4-dist-3d-4t.csv
+- run4-dist-3d-6t.csv
+- run4-dist-len1-1t.csv
+- run4-dist-len1-4t.csv
+- run4-dist-len1-6t.csv
+- run4-dist-rank9-1t.csv
+- run4-dist-rank9-4t.csv
+- run4-dist-rank9-6t.csv
+- run5-dist-3d-1t.csv
+- run5-dist-3d-4t.csv
+- run5-dist-3d-6t.csv
+- run5-dist-len1-1t.csv
+- run5-dist-len1-4t.csv
+- run5-dist-len1-6t.csv
+- run5-dist-rank9-1t.csv
+- run5-dist-rank9-4t.csv
+- run5-dist-rank9-6t.csv
+- run6-dist-3d-1t.csv
+- run6-dist-3d-4t.csv
+- run6-dist-3d-6t.csv
+- run6-dist-len1-1t.csv
+- run6-dist-len1-4t.csv
+- run6-dist-len1-6t.csv
+- run6-dist-rank9-1t.csv
+- run6-dist-rank9-4t.csv
+- run6-dist-rank9-6t.csv
+- run7-dist-3d-1t.csv
+- run7-dist-3d-4t.csv
+- run7-dist-3d-6t.csv
+- run7-dist-len1-1t.csv
+- run7-dist-len1-4t.csv
+- run7-dist-len1-6t.csv
+- run7-dist-rank9-1t.csv
+- run7-dist-rank9-4t.csv
+- run7-dist-rank9-6t.csv
+run_spec:
+  populations:
+  - regime: dist-3d
+    families:
+    - dist_c2c_a2a
+    - dist_c2c_p2p
+    - dist_c2c_inplace_a2a
+    - dist_c2c_inplace_p2p
+    - dist_r2c_a2a
+    - dist_r2c_p2p
+    - dist_c2r_a2a
+    - dist_c2r_p2p
+    - dist_r2r_dct2_a2a
+    - dist_r2r_dct2_p2p
+    - dist_r2r_inplace_a2a
+    - dist_r2r_inplace_p2p
+    - dist_dht_a2a
+    - dist_dht_p2p
+    - dist_dht_inplace_a2a
+    - dist_dht_inplace_p2p
+    - dist_mixed_c2c_r2r_a2a
+    - dist_mixed_c2c_r2r_p2p
+    - dist_mixed_c2c_r2r_inplace_a2a
+    - dist_mixed_c2c_r2r_inplace_p2p
+    - dist_mixed_r2c_r2r_a2a
+    - dist_mixed_r2c_r2r_p2p
+    n:
+    - 32x32x32
+    - 64x64x64
+    batch:
+    - 1
+  - regime: dist-len1
+    families:
+    - dist_r2c_a2a
+    - dist_r2c_p2p
+    - dist_c2r_a2a
+    - dist_c2r_p2p
+    n:
+    - 1x24x24
+    batch:
+    - 1
+  - regime: dist-rank9
+    families:
+    - dist_c2c_rank9_a2a
+    - dist_c2c_rank9_p2p
+    - dist_c2c_rank9_inplace_a2a
+    - dist_c2c_rank9_inplace_p2p
+    n:
+    - 12x12x12
+    batch:
+    - 2
+  dtypes:
+  - f32
+  - f64
+  engines:
+  - rustfft
+  - fftw
+  aa: 8
+  covers_declared_suite: true

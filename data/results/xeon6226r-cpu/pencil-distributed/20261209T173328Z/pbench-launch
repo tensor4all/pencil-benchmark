@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Generated launcher for pencil-rs 26c11b0275b19c76314bd4e845537907de28d997 (pbench_elf_sha256: a1a16285ab72ea7ed0fb03b4991cabdcd655069b7677566b5fb54c5984b3e5b4, resolved_lock_sha256: 3384631bfcb5a2f57892ff295cb63f378852e64f939888e4d52bad0e5b64bf3d).
+# Dispatches local regimes directly in-process and distributed regimes via mpiexec
+# inside pinned.sh's inherited taskset CPU affinity (--bind-to none).
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+EXPECTED_ELF_SHA="a1a16285ab72ea7ed0fb03b4991cabdcd655069b7677566b5fb54c5984b3e5b4"
+EXPECTED_LOCK_SHA="3384631bfcb5a2f57892ff295cb63f378852e64f939888e4d52bad0e5b64bf3d"
+EXPECTED_T0_RUN=""
+EXPECTED_T0_EVIDENCE_SHA=""
+EXPECTED_T0_REG_COMMIT=""
+actual_elf_sha="$(sha256sum "$HERE/pbench" | cut -d' ' -f1)"
+if [[ "$actual_elf_sha" != "$EXPECTED_ELF_SHA" ]]; then
+    echo "ERROR: pbench ELF SHA-256 mismatch (got $actual_elf_sha, expected $EXPECTED_ELF_SHA)" >&2
+    exit 1
+fi
+subcmd="${1:-}"
+if [[ "$subcmd" == "info" ]]; then
+    "$HERE/pbench" "$@"
+    if [[ -n "$EXPECTED_T0_RUN" ]]; then
+        printf 't0.baseline_run=%s\nt0.baseline_evidence_sha256=%s\n' "$EXPECTED_T0_RUN" "$EXPECTED_T0_EVIDENCE_SHA"
+        if [[ -n "$EXPECTED_T0_REG_COMMIT" ]]; then
+            printf 't0.registration_commit=%s\n' "$EXPECTED_T0_REG_COMMIT"
+        fi
+    fi
+    exit 0
+fi
+regime=""
+ranks="1"
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+    case "${args[i]}" in
+        --regime) regime="${args[i+1]:-}" ;;
+        --threads) ranks="${args[i+1]:-1}" ;;
+    esac
+done
+if [[ "$regime" == dist* ]]; then
+    exec mpiexec --oversubscribe --bind-to none -n "$ranks" "$HERE/pbench" "$@"
+else
+    exec "$HERE/pbench" "$@"
+fi

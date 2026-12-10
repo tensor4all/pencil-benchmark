@@ -23,6 +23,9 @@ active_t0_baselines:
     pencil-local:
       run: 20261209T055213Z
       evidence_sha256: 3b958597e3444176a3b0d6b09d1a8457b3075327c9f1c1e1944ed5d08e135e13
+    pencil-distributed:
+      run: 20261209T173328Z
+      evidence_sha256: 42aa339bbe04f67096b3b6362f06a55f6ef5189e1226d8ca90d548398efb64cd
 
 noise_disqualification:
   # Relative half-IQR = (Q3 - Q1) / (2 * median) over chronological samples_ms,
