@@ -158,6 +158,8 @@ pub struct CpuEnginePeak {
     pub constructor_peak_bytes: usize,
     pub constructor_retained_bytes: usize,
     pub after_constructor_peak_bytes: usize,
+    pub before_plan_ready_peak_bytes: usize,
+    pub fftw_install_retained_bytes: usize,
 }
 
 /// One gate window's peak accounting, split at the empty `CpuEngine` its plan is handed.
@@ -188,9 +190,28 @@ impl PeakWindow {
             constructor_peak_bytes: now.peak_live_bytes.saturating_sub(self.base_live_bytes),
             constructor_retained_bytes: now.live_bytes.saturating_sub(before.live_bytes),
             after_constructor_peak_bytes: 0,
+            before_plan_ready_peak_bytes: 0,
+            fftw_install_retained_bytes: 0,
         });
         reset_window();
         engine
+    }
+
+    #[cfg(measured_tenferro)]
+    pub fn record_fftw_install(&mut self, before: AllocSnapshot) {
+        let engine = self.engine.as_mut().expect("FFTW needs a measured engine");
+        engine.fftw_install_retained_bytes = snapshot()
+            .live_bytes
+            .checked_sub(before.live_bytes)
+            .expect("FFTW install released preexisting allocations");
+    }
+
+    #[cfg(measured_tenferro)]
+    pub fn record_plan_ready(&mut self) {
+        let engine = self.engine.as_mut().expect("plan needs a measured engine");
+        engine.before_plan_ready_peak_bytes = snapshot()
+            .peak_live_bytes
+            .saturating_sub(self.base_live_bytes);
     }
 
     /// Closes the window: raw peak live bytes keep their pre-split meaning, and the engine

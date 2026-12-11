@@ -54,19 +54,21 @@ enum Provider {
 
 /// The serial CPU engine the caller hands to `*_with_engine`.
 ///
-/// `window` is the gate window this plan runs in: the empty engine construction is priced
-/// on its own there, and everything the provider install or the plan adds stays counted.
+/// Gate windows preserve the full peak and record engine and FFTW setup separately.
 /// The failure travels to the constructor as a `Result` so a rank that cannot load the
 /// provider fails the collective instead of quietly returning a CPU plan its peers would
 /// not agree to.
 fn engine(
     provider: Provider,
-    window: Option<&mut alloc_counter::PeakWindow>,
+    mut window: Option<&mut alloc_counter::PeakWindow>,
 ) -> Result<CpuEngine, MpiFftError> {
-    let mut engine = alloc_counter::capture_empty_cpu_engine(window);
+    let mut engine = alloc_counter::capture_empty_cpu_engine(window.as_deref_mut());
     if provider == Provider::Fftw {
-        let fftw = Fftw::load(FftwPlanning::Estimate, NonZeroUsize::MIN)?;
-        fftw.install(&mut engine);
+        let before = window.as_ref().map(|_| alloc_counter::snapshot());
+        Fftw::load(FftwPlanning::Estimate, NonZeroUsize::MIN)?.install(&mut engine);
+        if let Some((window, before)) = window.zip(before) {
+            window.record_fftw_install(before);
+        }
     }
     Ok(engine)
 }
@@ -293,9 +295,19 @@ where
         ws: MpiFftWorkspace<Complex<R>, 3, 2>,
     }
     let build = |seed_mid: bool,
-                 window: Option<&mut alloc_counter::PeakWindow>|
+                 mut window: Option<&mut alloc_counter::PeakWindow>|
      -> Result<State<R>, String> {
-        let plan = c2c_plan::<R>(topology, dims, &extra, method, provider, window)?;
+        let plan = c2c_plan::<R>(
+            topology,
+            dims,
+            &extra,
+            method,
+            provider,
+            window.as_deref_mut(),
+        )?;
+        if let Some(window) = window {
+            window.record_plan_ready();
+        }
         let mut src =
             PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_c())
                 .map_err(|e| e.to_string())?;
@@ -391,8 +403,18 @@ where
     let run = MpiFftRunOptions::default();
     dist_measure_inplace(
         (world, mode),
-        |window: Option<&mut alloc_counter::PeakWindow>| {
-            let plan = c2c_plan::<R>(topology, dims, &extra, method, provider, window)?;
+        |mut window: Option<&mut alloc_counter::PeakWindow>| {
+            let plan = c2c_plan::<R>(
+                topology,
+                dims,
+                &extra,
+                method,
+                provider,
+                window.as_deref_mut(),
+            )?;
+            if let Some(window) = window {
+                window.record_plan_ready();
+            }
             let mut arr = plan.allocate_in_place().map_err(|e| e.to_string())?;
             {
                 let mut v = arr.view_mut().map_err(|e| e.to_string())?;
@@ -477,9 +499,19 @@ where
         ws: MpiFftWorkspace<Complex<R>, 3, 2, R>,
     }
     let build = |seed_mid: bool,
-                 window: Option<&mut alloc_counter::PeakWindow>|
+                 mut window: Option<&mut alloc_counter::PeakWindow>|
      -> Result<State<R>, String> {
-        let plan = r2c_plan::<R>(topology, dims, &extra, method, provider, window)?;
+        let plan = r2c_plan::<R>(
+            topology,
+            dims,
+            &extra,
+            method,
+            provider,
+            window.as_deref_mut(),
+        )?;
+        if let Some(window) = window {
+            window.record_plan_ready();
+        }
         let mut src =
             PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_r())
                 .map_err(|e| e.to_string())?;
@@ -577,9 +609,19 @@ where
         ws: MpiFftWorkspace<Complex<R>, 3, 2, R>,
     }
     let build = |seed_real_for_inv: bool,
-                 window: Option<&mut alloc_counter::PeakWindow>|
+                 mut window: Option<&mut alloc_counter::PeakWindow>|
      -> Result<State<R>, String> {
-        let plan = c2r_plan::<R>(topology, dims, &extra, method, provider, window)?;
+        let plan = c2r_plan::<R>(
+            topology,
+            dims,
+            &extra,
+            method,
+            provider,
+            window.as_deref_mut(),
+        )?;
+        if let Some(window) = window {
+            window.record_plan_ready();
+        }
         let mut spec_src =
             PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_c())
                 .map_err(|e| e.to_string())?;

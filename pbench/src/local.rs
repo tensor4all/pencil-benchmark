@@ -916,10 +916,10 @@ where
     fn nd_build(
         shape: [usize; 4],
         total: usize,
-        window: Option<&mut alloc_counter::PeakWindow>,
+        mut window: Option<&mut alloc_counter::PeakWindow>,
     ) -> Result<Self::State, String> {
         let mut state = TenferroNdState {
-            engine: alloc_counter::capture_empty_cpu_engine(window),
+            engine: alloc_counter::capture_empty_cpu_engine(window.as_deref_mut()),
             fft: tenferro_fft::FftExecutor::default(),
             // `Backward` is the declared `LocalC2cNdPlan` normalization: unnormalized
             // forward, inverse divided by the transformed volume.
@@ -940,6 +940,9 @@ where
         // in the plan window and its peak, and every measured call is steady state.
         state.run(true)?;
         state.run(false)?;
+        if let Some(window) = window {
+            window.record_plan_ready();
+        }
         for (i, slot) in state.buf.iter_mut().enumerate() {
             *slot = R::sample_complex(i);
         }

@@ -615,8 +615,9 @@ fn cpu_engine_peak_json(v: &[alloc_counter::CpuEnginePeak]) -> String {
         .iter()
         .map(|p| {
             format!(
-                "{{\"constructor_peak_bytes\": {}, \"constructor_retained_bytes\": {}, \"after_constructor_peak_bytes\": {}}}",
-                p.constructor_peak_bytes, p.constructor_retained_bytes, p.after_constructor_peak_bytes
+                "{{\"constructor_peak_bytes\": {}, \"constructor_retained_bytes\": {}, \"after_constructor_peak_bytes\": {}, \"before_plan_ready_peak_bytes\": {}, \"fftw_install_retained_bytes\": {}}}",
+                p.constructor_peak_bytes, p.constructor_retained_bytes, p.after_constructor_peak_bytes,
+                p.before_plan_ready_peak_bytes, p.fftw_install_retained_bytes
             )
         })
         .collect();

@@ -3309,6 +3309,82 @@ class CheckT0GatesContractTests(unittest.TestCase):
                 l_dps,
             )
 
+    def test_e0_fft_calibration_preserves_setup_peak_and_uses_trusted_bytes(self) -> None:
+        key = "dist-len1/dist_c2r_p2p/f32//1/24/24/1/fftw/1"
+        baseline = {"library": {"commit": T0_SHA}}
+        head = "b" * 40
+        harness = "c" * 40
+        candidate = {
+            "library": {"commit": head}, "suite_id": "pencil-distributed",
+            "target_profile": "example", "host": {"hostname": "example"},
+            "harness": {"commit": harness}, "suite_sha256": "d" * 64,
+        }
+        build = {name: name for name in CHECKER.E0_FFT_BUILD_FIELDS}
+        old = {"max_rank_peak_live_bytes": 100}
+        rank = {
+            "constructor_peak_bytes": 10, "constructor_retained_bytes": 10,
+            "after_constructor_peak_bytes": 134, "before_plan_ready_peak_bytes": 108,
+            "fftw_install_retained_bytes": 4,
+        }
+        new = {
+            "max_rank_peak_live_bytes": 134,
+            "cpu_engine_peak_windows": {"forward_first": [rank], "inverse_first": [dict(rank)]},
+        }
+        owners = [[[6, 26, 4]], [[6, 26, 4]]]
+        data = {
+            "identity": {
+                "t0_commit": T0_SHA, "candidate_commit": head, "target_profile": "example",
+                "hostname": "example", "suite_sha256": "d" * 64, "build": build,
+            },
+            "harness_commit": harness,
+            "cells": {key: {
+                "t0": CHECKER.gate_memory_fingerprint(old),
+                "candidate": CHECKER.gate_memory_fingerprint(new), "windows": owners,
+            }},
+        }
+        raw = json.dumps(data).encode()
+        policy = {"candidate_commit": head, "sha256": hashlib.sha256(raw).hexdigest()}
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            file = repo / CHECKER.E0_FFT_CALIBRATION_PATH
+            file.parent.mkdir()
+            file.write_bytes(raw)
+
+            def evaluate(ref=None):
+                return CHECKER.e0_fft_calibrated_peaks(
+                    policy, repo, ref, baseline, candidate, build, {key: old}, {key: new},
+                )
+
+            self.assertEqual(evaluate(), {key: 100})
+            cfg = yaml.safe_load(GATES_YAML.read_text(encoding="utf-8"))
+            cfg["thresholds"]["e0_fft_memory_calibration"] = policy
+            CHECKER.validate_gates_config(cfg, file)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "add", str(file)], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "-c", "user.email=test@example.invalid", "-c", "user.name=Test",
+                 "commit", "-qm", "predeclare measurement calibration"], cwd=repo, check=True,
+            )
+            file.write_bytes(b"{}")
+            self.assertEqual(evaluate("main"), {key: 100})
+            with self.assertRaisesRegex(ValueError, "calibration digest mismatch"):
+                evaluate()
+            candidate["library"]["commit"] = "e" * 40
+            self.assertEqual(evaluate("main"), {})
+            candidate["library"]["commit"] = head
+            old["max_rank_peak_live_bytes"] += 1
+            with self.assertRaisesRegex(ValueError, "fields differ from the E0 FFT calibration"):
+                evaluate("main")
+
+        # The retained allowance cannot hide a preparation peak or move between windows.
+        late = dict(rank, after_constructor_peak_bytes=146, before_plan_ready_peak_bytes=124)
+        self.assertEqual(CHECKER.calibrated_fft_peak_bytes(key, [[rank], [late]], owners, 100), 114)
+        self.assertEqual(CHECKER.calibrated_fft_peak_bytes(key, [[rank], [rank]], [owners[0], [[6, 10, 4]]], 100), 116)
+        with self.assertRaisesRegex(ValueError, "wrong rank count"):
+            CHECKER.calibrated_fft_peak_bytes(key, [[rank]], [owners[0] * 2], 100)
+        with self.assertRaisesRegex(ValueError, "does not fit the measured setup"):
+            CHECKER.calibrated_fft_peak_bytes(key, [[rank]], [[[6, 26, 5]]], 100)
+
     def test_empty_cpu_engine_peak_split_raw_and_adjusted_scope(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = pathlib.Path(tmp)
@@ -3413,8 +3489,12 @@ class CheckT0GatesContractTests(unittest.TestCase):
             self.assertTrue(any("peak live-byte regression" in line for line in l_ctor), l_ctor)
 
             # Every consistency rule of the split is enforced.
+            reject_number = 0
+
             def expect_reject(overrides, needle: str) -> None:
-                run = repo / f"reject-{abs(hash(needle)) % 10**8}"
+                nonlocal reject_number
+                reject_number += 1
+                run = repo / f"reject-{reject_number}"
                 write_declared_suite_run(
                     repo,
                     run,
@@ -3464,6 +3544,21 @@ class CheckT0GatesContractTests(unittest.TestCase):
                 {"cpu_engine_peak_windows": {"forward_first": [rank(520_000, 11_696, 520_000)]}},
                 "must be a mapping of exactly",
             )
+
+            ready = dict(rank(20_000, 11_696, 520_000), before_plan_ready_peak_bytes=21_000)
+            expect_reject(
+                {"cpu_engine_peak_windows": both([ready])},
+                "invalid or mixed cpu_engine_peak_windows schema",
+            )
+            for overrides in (
+                {"before_plan_ready_peak_bytes": 520_001, "fftw_install_retained_bytes": 0},
+                {"before_plan_ready_peak_bytes": 11_695, "fftw_install_retained_bytes": 0},
+                {"fftw_install_retained_bytes": 1},
+            ):
+                expect_reject(
+                    {"cpu_engine_peak_windows": both([ready | overrides])},
+                    "invalid FFT setup split",
+                )
 
             # A one-window in-place cell must not claim an inverse-first window, and a
             # family outside the declared set may not carry the field at all.

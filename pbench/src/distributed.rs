@@ -91,26 +91,34 @@ fn gather_engine_peaks(
     let Some(local) = local else {
         return Ok(None);
     };
-    let ctor_peak = gather_ranks_u64(world, local.constructor_peak_bytes as u64);
-    let ctor_retained = gather_ranks_u64(world, local.constructor_retained_bytes as u64);
-    let after = gather_ranks_u64(world, local.after_constructor_peak_bytes as u64);
-    Ok(Some(
-        ctor_peak
+    const WORDS: usize = 5;
+    let send = [
+        local.constructor_peak_bytes as u64,
+        local.constructor_retained_bytes as u64,
+        local.after_constructor_peak_bytes as u64,
+        local.before_plan_ready_peak_bytes as u64,
+        local.fftw_install_retained_bytes as u64,
+    ];
+    let root = world.process_at_rank(0);
+    let peaks = if world.rank() == 0 {
+        let mut recv = vec![0_u64; WORDS * world.size() as usize];
+        root.gather_into_root(&send[..], &mut recv[..]);
+        recv.as_chunks::<WORDS>()
+            .0
             .iter()
-            .zip(ctor_retained.iter())
-            .zip(after.iter())
-            .map(
-                |(
-                    (&constructor_peak_bytes, &constructor_retained_bytes),
-                    &after_constructor_peak_bytes,
-                )| alloc_counter::CpuEnginePeak {
-                    constructor_peak_bytes,
-                    constructor_retained_bytes,
-                    after_constructor_peak_bytes,
-                },
-            )
-            .collect(),
-    ))
+            .map(|w| alloc_counter::CpuEnginePeak {
+                constructor_peak_bytes: w[0] as usize,
+                constructor_retained_bytes: w[1] as usize,
+                after_constructor_peak_bytes: w[2] as usize,
+                before_plan_ready_peak_bytes: w[3] as usize,
+                fftw_install_retained_bytes: w[4] as usize,
+            })
+            .collect()
+    } else {
+        root.gather_into(&send[..]);
+        Vec::new()
+    };
+    Ok(Some(peaks))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

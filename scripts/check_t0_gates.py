@@ -1105,6 +1105,10 @@ def inplace_families_requiring_independent_inv_first(
     return required
 
 
+def is_hex_digest(value: object, width: int) -> bool:
+    return isinstance(value, str) and len(value) == width and re.fullmatch(r"[0-9a-f]+", value) is not None
+
+
 def validate_gates_config(cfg: object, source: pathlib.Path) -> tuple[str, dict, dict]:
     if not isinstance(cfg, dict):
         raise ValueError(f"{source}: expected YAML mapping")
@@ -1188,6 +1192,13 @@ def validate_gates_config(cfg: object, source: pathlib.Path) -> tuple[str, dict,
         raise ValueError(
             f"{source}: thresholds.exclude_empty_cpu_engine_live_bytes must be boolean"
         )
+    fft_policy = thresh.get("e0_fft_memory_calibration")
+    if fft_policy is not None:
+        if (not isinstance(fft_policy, dict) or set(fft_policy) != {"candidate_commit", "sha256"}
+                or not is_hex_digest(fft_policy["candidate_commit"], 40)
+                or fft_policy["candidate_commit"] == t0_sha or not is_hex_digest(fft_policy["sha256"], 64)
+                or not thresh.get("exclude_empty_cpu_engine_live_bytes")):
+            raise ValueError(f"{source}: invalid thresholds.e0_fft_memory_calibration")
     for ikey in (
         "max_local_plan_first_allocs",
         "max_local_plan_steady_allocs",
@@ -2673,6 +2684,10 @@ CPU_ENGINE_PEAK_FIELDS = (
     "constructor_retained_bytes",
     "after_constructor_peak_bytes",
 )
+FFT_READY_PEAK_FIELDS = (
+    "before_plan_ready_peak_bytes",
+    "fftw_install_retained_bytes",
+)
 
 
 def parse_cpu_engine_peak_windows(
@@ -2709,6 +2724,10 @@ def parse_cpu_engine_peak_windows(
             "{forward_first, inverse_first}"
         )
     windows: list[list[dict[str, int]]] = []
+    legacy_fields = set(CPU_ENGINE_PEAK_FIELDS)
+    current_fields = legacy_fields | set(FFT_READY_PEAK_FIELDS)
+    schema = None
+    native = cell_key.rsplit("/", 2)[-2] == "fftw"
     for name in ("forward_first", "inverse_first"):
         entries = raw[name]
         if name == "inverse_first" and expected_windows == 1:
@@ -2725,13 +2744,12 @@ def parse_cpu_engine_peak_windows(
             )
         window: list[dict[str, int]] = []
         for rank, entry in enumerate(entries):
-            if not isinstance(entry, dict) or set(entry) != set(CPU_ENGINE_PEAK_FIELDS):
-                raise ValueError(
-                    f"{cell_key}: cpu_engine_peak_windows.{name}[{rank}]={entry!r} must be a "
-                    f"mapping of exactly {list(CPU_ENGINE_PEAK_FIELDS)}"
-                )
+            fields = set(entry) if isinstance(entry, dict) else set()
+            if fields not in (legacy_fields, current_fields) or (schema is not None and fields != schema):
+                raise ValueError(f"{cell_key}: invalid or mixed cpu_engine_peak_windows schema at {name}[{rank}]")
+            schema = fields
             parsed: dict[str, int] = {}
-            for field in CPU_ENGINE_PEAK_FIELDS:
+            for field in entry:
                 value = entry[field]
                 if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                     raise ValueError(
@@ -2751,6 +2769,13 @@ def parse_cpu_engine_peak_windows(
                     f"{parsed['after_constructor_peak_bytes']} B does not exceed the retained "
                     f"{parsed['constructor_retained_bytes']} B"
                 )
+            if fields == current_fields:
+                ready = parsed["before_plan_ready_peak_bytes"]
+                fftw = parsed["fftw_install_retained_bytes"]
+                if (ready > parsed["after_constructor_peak_bytes"]
+                        or ready < parsed["constructor_retained_bytes"] + fftw
+                        or (fftw != 0 and not native)):
+                    raise ValueError(f"{cell_key}: invalid FFT setup split at {name}[{rank}]")
             window.append(parsed)
         windows.append(window)
     recomputed = max(
@@ -2773,6 +2798,97 @@ def cpu_engine_adjusted_peak_bytes(windows: list[list[dict[str, int]]]) -> int:
         for window in windows
         for entry in window
     )
+
+
+E0_FFT_CALIBRATION_PATH = "benchmarks/e0-fft-memory.json"
+E0_FFT_BUILD_FIELDS = (
+    "build_profile", "build_rustc", "build_codegen_sha256",
+    "mpi_library_sha256", "fftw_f32_sha256", "fftw_f64_sha256",
+)
+
+
+def gate_memory_fingerprint(metrics: dict) -> str:
+    stable = {k: v for k, v in metrics.items() if k not in ("plan_ms", "first_exec_ms")}
+    return hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def calibrated_fft_peak_bytes(key: str, windows: list[list[dict[str, int]]], raw: object, base_peak: int) -> int:
+    if not isinstance(raw, list) or len(raw) != len(windows):
+        raise ValueError(f"{key}: FFT calibration has the wrong window count")
+    peaks = []
+    for recorded, owners in zip(windows, raw, strict=True):
+        if not isinstance(owners, list) or len(owners) != len(recorded):
+            raise ValueError(f"{key}: FFT calibration has the wrong rank count")
+        for live, owner in zip(recorded, owners, strict=True):
+            t0, candidate, fftw = parse_rank_vec(key, "calibrated FFT bytes", owner, 3)
+            ready, install = (live.get(k) for k in FFT_READY_PEAK_FIELDS)
+            retained = live["constructor_retained_bytes"]
+            if (ready is None or fftw != install or t0 > base_peak
+                    or candidate + fftw + retained > ready):
+                raise ValueError(f"{key}: FFT calibration does not fit the measured setup")
+            delta = max(candidate + fftw - t0, 0)
+            peaks.append(max(ready, live["after_constructor_peak_bytes"] - delta) - retained)
+    return max(peaks)
+
+
+def e0_fft_calibrated_peaks(
+    policy: dict | None, repo: pathlib.Path, ref: str | None,
+    baseline: dict, candidate: dict, gmeta: dict, base_gates: dict, cand_gates: dict,
+) -> dict[str, int]:
+    """Use trusted, exact-revision accounting only for the E0 distributed pair."""
+    if (policy is None or candidate["suite_id"] != "pencil-distributed"
+            or candidate["library"]["commit"] != policy["candidate_commit"]):
+        return {}
+    if ref is None:
+        raw = _read_regular_bytes_nofollow(repo / E0_FFT_CALIBRATION_PATH)
+    else:
+        sha = resolve_git_branch_or_commit_ref(repo, ref)
+        result = _run_subprocess_checked(
+            ["git", "-C", str(repo), "show", f"{sha}:{E0_FFT_CALIBRATION_PATH}"],
+            capture_output=True, check=False,
+        )
+        if result.returncode != 0:
+            raise ValueError(f"{ref}: missing trusted {E0_FFT_CALIBRATION_PATH}")
+        raw = result.stdout
+    if hashlib.sha256(raw).hexdigest() != policy["sha256"]:
+        raise ValueError("E0 FFT memory calibration digest mismatch")
+    data = json.loads(raw)
+    identity = {
+        "t0_commit": baseline["library"]["commit"],
+        "candidate_commit": candidate["library"]["commit"],
+        "target_profile": candidate["target_profile"],
+        "hostname": candidate["host"]["hostname"],
+        "suite_sha256": candidate["suite_sha256"],
+        "build": {k: gmeta[k] for k in E0_FFT_BUILD_FIELDS},
+    }
+    if not isinstance(data, dict) or data.get("identity") != identity:
+        raise ValueError("E0 FFT memory calibration was recorded for a different pair or environment")
+    calibration_commit = data.get("harness_commit")
+    if not is_hex_digest(calibration_commit, 40):
+        raise ValueError("invalid E0 FFT memory calibration harness_commit")
+    match, why = harness_measurement_sources_match(repo, calibration_commit, candidate["harness"]["commit"])
+    if not match:
+        raise ValueError(f"E0 FFT memory calibration: {why}")
+    cells = data.get("cells")
+    expected = {k for k in cand_gates if k.split("/")[1] in CPU_ENGINE_PEAK_FAMILIES}
+    if not isinstance(cells, dict) or not expected or cells.keys() != expected or not expected <= base_gates.keys():
+        raise ValueError("E0 FFT memory calibration has a different spectral cell grid")
+    peaks = {}
+    for key, entry in cells.items():
+        before, after = base_gates[key], cand_gates[key]
+        if (not isinstance(entry, dict) or set(entry) != {"t0", "candidate", "windows"}
+                or entry["t0"] != gate_memory_fingerprint(before)
+                or entry["candidate"] != gate_memory_fingerprint(after)):
+            raise ValueError(f"{key}: recorded memory fields differ from the E0 FFT calibration")
+        parts = key.split("/")
+        windows = parse_cpu_engine_peak_windows(
+            key, after.get("cpu_engine_peak_windows"), int(parts[-1]), parts[1], False,
+            is_t0_commit=False, raw_peak_bytes=after["max_rank_peak_live_bytes"],
+        )
+        if windows is None:
+            raise ValueError(f"{key}: missing FFT setup measurements")
+        peaks[key] = calibrated_fft_peak_bytes(key, windows, entry["windows"], before["max_rank_peak_live_bytes"])
+    return peaks
 
 
 def check_verify_local_allocations(
@@ -3715,6 +3831,10 @@ def _evaluate_impl(
             )
         )
 
+    calibrated_peaks = e0_fft_calibrated_peaks(
+        thresh.get("e0_fft_memory_calibration"), root, trusted_gates_ref,
+        base_manifest, cand_manifest, cand_gmeta, base_gates, cand_gates,
+    )
     for cell_key in sorted(set(base_parsed) & set(cand_parsed)):
         parts = cell_key.split("/")
         ranks = int(parts[9])
@@ -3791,6 +3911,7 @@ def _evaluate_impl(
                         f"inv={ci_b[r]} B (T0 {bi_b[r]} B), pif={cpif_b[r]} B (T0 {bpif_b[r]} B)"
                     )
 
+        c_peak_effective = calibrated_peaks.get(cell_key, c_peak_effective)
         if c_peak_effective > max_mem_ratio * b_peak_effective:
             ratio = (
                 math.inf
@@ -3828,10 +3949,12 @@ def _evaluate_impl(
     if failures:
         return 1, [*failures, f"failed {len(failures)} gate check(s)", "VERDICT: FAIL"]
 
-    return 0, [
+    lines = [
         f"checked {len(cand_sets)} timed cell(s) and {len(cand_gates)} gate cell(s) against T0 {expected_t0_sha[:12]}",
-        "VERDICT: PASS",
     ]
+    if calibrated_peaks:
+        lines.append(f"applied trusted E0 FFT memory calibration to {len(calibrated_peaks)} cells; raw peaks retained")
+    return 0, [*lines, "VERDICT: PASS"]
 
 
 def compute_t0_evidence_sha256(
