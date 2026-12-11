@@ -561,11 +561,21 @@ cp "$ws_dir/Cargo.lock" "$stage_dir/Cargo.lock.resolved"
 chmod 644 "$tmp_tlock" "$stage_dir/Cargo.lock.resolved"
 mv -f "$tmp_tlock" "$target/Cargo.lock.resolved"
 
-cat > "$stage_dir/pbench-launch" <<EOF
+# The split reporter is embedded below, so the archived launcher executes nothing outside
+# itself.
+split_launcher_py="$PROJECT_DIR/pbench/launcher/split_launch.py"
+[[ -f "$split_launcher_py" ]] || {
+    echo "ERROR: $split_launcher_py is missing" >&2; exit 1; }
+
+{
+cat <<EOF
 #!/usr/bin/env bash
 # Generated launcher for pencil-rs $rev (pbench_elf_sha256: $elf_sha, resolved_lock_sha256: $lock_sha).
 # Dispatches local regimes directly in-process and distributed regimes via mpiexec
 # inside pinned.sh's inherited taskset CPU affinity (--bind-to none).
+# A distributed run whose fftw row spans the legacy mixed families and the rest runs as two
+# MPI child processes and composes one result, because one process must not hold both a
+# legacy native FFT plan and a unified native FFT plan.
 set -euo pipefail
 HERE="\$(cd "\$(dirname "\$0")" && pwd)"
 EXPECTED_ELF_SHA="$elf_sha"
@@ -589,21 +599,57 @@ if [[ "\$subcmd" == "info" ]]; then
     fi
     exit 0
 fi
+EOF
+cat <<'PBENCH_SPLIT_LAUNCH_HEAD'
 regime=""
 ranks="1"
-args=("\$@")
-for ((i=0; i<\${#args[@]}; i++)); do
-    case "\${args[i]}" in
-        --regime) regime="\${args[i+1]:-}" ;;
-        --threads) ranks="\${args[i+1]:-1}" ;;
+rows=""
+families=""
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+    case "${args[i]}" in
+        --regime) regime="${args[i+1]:-}" ;;
+        --threads) ranks="${args[i+1]:-1}" ;;
+        --rows) rows="${args[i+1]:-}" ;;
+        --family) families="${args[i+1]:-}" ;;
     esac
 done
-if [[ "\$regime" == dist* ]]; then
-    exec mpiexec --oversubscribe --bind-to none -n "\$ranks" "\$HERE/pbench" "\$@"
-else
-    exec "\$HERE/pbench" "\$@"
+if [[ "$regime" != dist* ]]; then
+    exec "$HERE/pbench" "$@"
 fi
-EOF
+# One kind of native FFT plan per process (`E0`/`E1`), so an fftw row over both the legacy
+# mixed families and the rest is two launches with one composed result. Any other run keeps
+# the single existing launch.
+split=0
+if [[ ",${rows// /}," == *,fftw,* ]]; then
+    legacy=0
+    unified=0
+    IFS=',' read -r -a family_list <<< "$families"
+    for family in "${family_list[@]}"; do
+        family="${family// /}"
+        if [[ -z "$family" ]]; then
+            continue
+        fi
+        if [[ "$family" == dist_mixed_* ]]; then
+            legacy=1
+        else
+            unified=1
+        fi
+    done
+    if (( legacy && unified )); then
+        split=1
+    fi
+fi
+if (( ! split )); then
+    exec mpiexec --oversubscribe --bind-to none -n "$ranks" "$HERE/pbench" "$@"
+fi
+python3 - --pbench "$HERE/pbench" --ranks "$ranks" -- "$@" <<'PBENCH_SPLIT_LAUNCH_PY'
+PBENCH_SPLIT_LAUNCH_HEAD
+cat "$split_launcher_py"
+cat <<'PBENCH_SPLIT_LAUNCH_TAIL'
+PBENCH_SPLIT_LAUNCH_PY
+PBENCH_SPLIT_LAUNCH_TAIL
+} > "$stage_dir/pbench-launch"
 chmod 755 "$stage_dir/pbench-launch"
 mv -T "$stage_dir" "$bin_dir"
 

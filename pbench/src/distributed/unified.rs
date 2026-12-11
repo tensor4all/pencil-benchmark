@@ -3,10 +3,17 @@
 //!
 //! `run_distributed_cell` is the only caller. Every arm here keeps the legacy cell key,
 //! seeding, oracles and measurement harness, so `T0` and the candidate differ in the FFT
-//! provider alone. A cell that this module does not claim, and every `fftw` row, stays on
-//! the legacy dispatch, except the real-to-real families: their `fftw` row declares the
-//! suite's documented `E2` blind spot instead of reporting a fallback number.
+//! provider alone. A cell that this module does not claim stays on the legacy dispatch.
+//!
+//! The `fftw` row of a claimed spectral cell runs here too, on a plan built over an engine
+//! carrying tenferro's FFTW provider, so one candidate process never holds both a native
+//! unified plan and a legacy native plan. Two exceptions keep their own route: the
+//! real-to-real families declare the suite's documented `E2` blind spot on that row instead
+//! of reporting a fallback number, and every `dist_mixed_*` family stays legacy because no
+//! unified mixed plan exists. `pbench-launch` runs those two routes in separate MPI
+//! processes for that reason.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use mpi::datatype::Equivalence;
@@ -14,9 +21,9 @@ use mpi::topology::{Communicator, SimpleCommunicator};
 use num_complex::Complex;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
-    C2cPlan, C2rPlan, DhtPlan, DhtnOptions, DistributedLayout, FftNorm, FftReal, FftnOptions,
-    MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions, MpiFftWorkspace, R2cPlan, R2rKind, R2rPlan,
-    R2rnOptions, TransposeMethod,
+    C2cPlan, C2rPlan, CpuEngine, DhtPlan, DhtnOptions, DistributedLayout, FftNorm, FftReal,
+    FftnOptions, Fftw, FftwPlanning, MpiFftError, MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions,
+    MpiFftWorkspace, R2cPlan, R2rKind, R2rPlan, R2rnOptions, TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
@@ -33,6 +40,32 @@ fn layout(method: TransposeMethod) -> DistributedLayout {
     DistributedLayout {
         transpose_method: method,
         ..DistributedLayout::default()
+    }
+}
+
+/// The FFT provider a cell's row selects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Provider {
+    /// The backend's own portable kernels, as in the `rustfft` row.
+    Cpu,
+    /// tenferro's runtime-loaded FFTW, as in the `fftw` row.
+    Fftw,
+}
+
+/// The serial CPU engine the caller hands to `*_with_engine`.
+///
+/// The failure travels to the constructor as a `Result` so a rank that cannot load the
+/// provider fails the collective instead of quietly returning a CPU plan its peers would
+/// not agree to.
+fn engine(provider: Provider) -> Result<CpuEngine, MpiFftError> {
+    match provider {
+        Provider::Cpu => Ok(CpuEngine::serial()),
+        Provider::Fftw => {
+            let fftw = Fftw::load(FftwPlanning::Estimate, NonZeroUsize::MIN)?;
+            let mut engine = CpuEngine::serial();
+            fftw.install(&mut engine);
+            Ok(engine)
+        }
     }
 }
 
@@ -65,17 +98,19 @@ fn c2c_plan<R>(
     dims: [usize; 3],
     extra: &ExtraShape,
     method: TransposeMethod,
+    provider: Provider,
 ) -> Result<MpiFftPlan<Complex<R>, Complex<R>, 3, 2>, String>
 where
     R: FftReal,
     Complex<R>: Equivalence + TensorScalar,
 {
     let input = Pencil::new_default(Arc::clone(topology), dims).map_err(|e| e.to_string())?;
-    MpiFftPlan::fftn(
+    MpiFftPlan::fftn_with_engine(
         input,
         extra.clone(),
         &FftnOptions::default(),
         layout(method),
+        engine(provider),
     )
     .map_err(|e| e.to_string())
 }
@@ -85,6 +120,7 @@ fn r2c_plan<R>(
     dims: [usize; 3],
     extra: &ExtraShape,
     method: TransposeMethod,
+    provider: Provider,
 ) -> Result<MpiFftPlan<R, Complex<R>, 3, 2>, String>
 where
     R: FftReal + TensorScalar,
@@ -92,11 +128,12 @@ where
 {
     let input = Pencil::new_default(Arc::clone(topology), dims).map_err(|e| e.to_string())?;
     // The real axis is listed last, so axis 0 is the reduction axis, as in `R2cPlan`.
-    MpiFftPlan::rfftn(
+    MpiFftPlan::rfftn_with_engine(
         input,
         extra.clone(),
         &FftnOptions::default().axes(vec![1, 2, 0]),
         layout(method),
+        engine(provider),
     )
     .map_err(|e| e.to_string())
 }
@@ -106,6 +143,7 @@ fn c2r_plan<R>(
     dims: [usize; 3],
     extra: &ExtraShape,
     method: TransposeMethod,
+    provider: Provider,
 ) -> Result<MpiFftPlan<Complex<R>, R, 3, 2>, String>
 where
     R: FftReal + TensorScalar,
@@ -116,7 +154,7 @@ where
         Pencil::new_default(Arc::clone(topology), complex_shape).map_err(|e| e.to_string())?;
     // `Forward` leaves the complex-to-real direction unnormalized and normalizes the
     // real-to-complex direction, which is `C2rPlan`'s declared contract.
-    MpiFftPlan::irfftn(
+    MpiFftPlan::irfftn_with_engine(
         input,
         extra.clone(),
         &FftnOptions::default()
@@ -124,12 +162,40 @@ where
             .shape(Some(vec![dims[1], dims[2], dims[0]]))
             .norm(FftNorm::Forward),
         layout(method),
+        engine(provider),
     )
     .map_err(|e| e.to_string())
 }
 
-/// Runs one claimed CPU FFT cell on [`MpiFftPlan`], or returns `None` when the cell stays
-/// on the legacy dispatch.
+/// The cells this module claims, and the arm that runs each one.
+#[derive(Clone, Copy)]
+enum Claim {
+    C2cOop,
+    C2cInplace,
+    R2cOop,
+    C2rOop,
+    RealSame(RealSame, bool),
+}
+
+impl Claim {
+    fn of(family: &str) -> Option<Self> {
+        match family {
+            "dist_c2c_a2a" | "dist_c2c_p2p" | "dist_c2c_rank9_a2a" | "dist_c2c_rank9_p2p" => {
+                Some(Self::C2cOop)
+            }
+            "dist_c2c_inplace_a2a"
+            | "dist_c2c_inplace_p2p"
+            | "dist_c2c_rank9_inplace_a2a"
+            | "dist_c2c_rank9_inplace_p2p" => Some(Self::C2cInplace),
+            "dist_r2c_a2a" | "dist_r2c_p2p" => Some(Self::R2cOop),
+            "dist_c2r_a2a" | "dist_c2r_p2p" => Some(Self::C2rOop),
+            other => RealSame::cell(other).map(|(kind, in_place)| Self::RealSame(kind, in_place)),
+        }
+    }
+}
+
+/// Runs one claimed FFT cell on [`MpiFftPlan`] with the provider its row selects, or returns
+/// `None` when the cell stays on the legacy dispatch.
 pub(super) fn run_matched<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -139,43 +205,42 @@ where
     R: BenchScalar + FftReal + Equivalence + TensorScalar,
     Complex<R>: Equivalence + TensorScalar,
 {
-    let real_same = RealSame::cell(spec.family);
-    if real_same.is_some() && spec.row == "fftw" {
+    let Some(claim) = Claim::of(spec.family) else {
+        return Ok(None);
+    };
+    let provider = match spec.row {
+        "rustfft" => Provider::Cpu,
+        "fftw" => Provider::Fftw,
+        other => return Err(format!("unknown engine row {other:?}")),
+    };
+    if matches!(claim, Claim::RealSame(..)) && provider == Provider::Fftw {
         // No unified FFTW real-to-real kernel exists yet (`E2`). A legacy FFTW number, or a
         // CPU number under this row, would claim a kernel that did not run.
         return Ok(Some(CellOutcome::Skipped(FFTW_REAL_SAME_SKIP.to_string())));
     }
-    if spec.row != "rustfft" {
-        return Ok(None);
+    if provider == Provider::Fftw && !spec.fftw_ok {
+        return Ok(Some(CellOutcome::Skipped(
+            FFTW_UNAVAILABLE_SKIP.to_string(),
+        )));
     }
     let dims = spec.shape.dims3()?;
     let extra = super::cell_extra(spec)?;
     let method = super::cell_method(spec.family);
-    if let Some((kind, in_place)) = real_same {
-        let outcome = if in_place {
-            real_same_inplace::<R>(kind, world, topology, dims, extra, method, spec.mode)?
-        } else {
-            real_same_oop::<R>(kind, world, topology, dims, extra, method, spec.mode)?
-        };
-        return Ok(Some(outcome));
-    }
-    let outcome = match spec.family {
-        "dist_c2c_a2a" | "dist_c2c_p2p" | "dist_c2c_rank9_a2a" | "dist_c2c_rank9_p2p" => {
-            c2c_oop::<R>(world, topology, dims, extra, method, spec.mode)?
+    let mode = spec.mode;
+    let outcome = match claim {
+        Claim::C2cOop => c2c_oop::<R>(world, topology, dims, extra, method, provider, mode)?,
+        Claim::C2cInplace => {
+            c2c_inplace::<R>(world, topology, dims, extra, method, provider, mode)?
         }
-        "dist_c2c_inplace_a2a"
-        | "dist_c2c_inplace_p2p"
-        | "dist_c2c_rank9_inplace_a2a"
-        | "dist_c2c_rank9_inplace_p2p" => {
-            c2c_inplace::<R>(world, topology, dims, extra, method, spec.mode)?
+        Claim::R2cOop => r2c_oop::<R>(world, topology, dims, extra, method, provider, mode)?,
+        Claim::C2rOop => c2r_oop::<R>(world, topology, dims, extra, method, provider, mode)?,
+        Claim::RealSame(kind, in_place) => {
+            if in_place {
+                real_same_inplace::<R>(kind, world, topology, dims, extra, method, mode)?
+            } else {
+                real_same_oop::<R>(kind, world, topology, dims, extra, method, mode)?
+            }
         }
-        "dist_r2c_a2a" | "dist_r2c_p2p" => {
-            r2c_oop::<R>(world, topology, dims, extra, method, spec.mode)?
-        }
-        "dist_c2r_a2a" | "dist_c2r_p2p" => {
-            c2r_oop::<R>(world, topology, dims, extra, method, spec.mode)?
-        }
-        _ => return Ok(None),
     };
     Ok(Some(outcome))
 }
@@ -186,6 +251,7 @@ fn c2c_oop<R>(
     dims: [usize; 3],
     extra: ExtraShape,
     method: TransposeMethod,
+    provider: Provider,
     mode: Mode,
 ) -> Result<CellOutcome, String>
 where
@@ -203,7 +269,7 @@ where
             method,
         )
         .map_err(|e| e.to_string())?;
-        let unified = c2c_plan::<R>(topology, dims, &extra, method)?;
+        let unified = c2c_plan::<R>(topology, dims, &extra, method, provider)?;
         assert_same_route(
             "dist_c2c_oop",
             (unified.input_pencil(), unified.output_pencil(), &extra),
@@ -219,7 +285,7 @@ where
         ws: MpiFftWorkspace<Complex<R>, 3, 2>,
     }
     let build = |seed_mid: bool| -> Result<State<R>, String> {
-        let plan = c2c_plan::<R>(topology, dims, &extra, method)?;
+        let plan = c2c_plan::<R>(topology, dims, &extra, method, provider)?;
         let mut src =
             PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_c())
                 .map_err(|e| e.to_string())?;
@@ -282,6 +348,7 @@ fn c2c_inplace<R>(
     dims: [usize; 3],
     extra: ExtraShape,
     method: TransposeMethod,
+    provider: Provider,
     mode: Mode,
 ) -> Result<CellOutcome, String>
 where
@@ -298,7 +365,7 @@ where
             method,
         )
         .map_err(|e| e.to_string())?;
-        let unified = c2c_plan::<R>(topology, dims, &extra, method)?;
+        let unified = c2c_plan::<R>(topology, dims, &extra, method, provider)?;
         assert_same_route(
             "dist_c2c_inplace",
             (unified.input_pencil(), unified.output_pencil(), &extra),
@@ -315,7 +382,7 @@ where
     dist_measure_inplace(
         (world, mode),
         || {
-            let plan = c2c_plan::<R>(topology, dims, &extra, method)?;
+            let plan = c2c_plan::<R>(topology, dims, &extra, method, provider)?;
             let mut arr = plan.allocate_in_place().map_err(|e| e.to_string())?;
             {
                 let mut v = arr.view_mut().map_err(|e| e.to_string())?;
@@ -367,6 +434,7 @@ fn r2c_oop<R>(
     dims: [usize; 3],
     extra: ExtraShape,
     method: TransposeMethod,
+    provider: Provider,
     mode: Mode,
 ) -> Result<CellOutcome, String>
 where
@@ -383,7 +451,7 @@ where
             method,
         )
         .map_err(|e| e.to_string())?;
-        let unified = r2c_plan::<R>(topology, dims, &extra, method)?;
+        let unified = r2c_plan::<R>(topology, dims, &extra, method, provider)?;
         assert_same_route(
             "dist_r2c_oop",
             (unified.input_pencil(), unified.output_pencil(), &extra),
@@ -399,7 +467,7 @@ where
         ws: MpiFftWorkspace<Complex<R>, 3, 2, R>,
     }
     let build = |seed_mid: bool| -> Result<State<R>, String> {
-        let plan = r2c_plan::<R>(topology, dims, &extra, method)?;
+        let plan = r2c_plan::<R>(topology, dims, &extra, method, provider)?;
         let mut src =
             PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_r())
                 .map_err(|e| e.to_string())?;
@@ -461,6 +529,7 @@ fn c2r_oop<R>(
     dims: [usize; 3],
     extra: ExtraShape,
     method: TransposeMethod,
+    provider: Provider,
     mode: Mode,
 ) -> Result<CellOutcome, String>
 where
@@ -480,7 +549,7 @@ where
             layout(method),
         )
         .map_err(|e| e.to_string())?;
-        let unified = c2r_plan::<R>(topology, dims, &extra, method)?;
+        let unified = c2r_plan::<R>(topology, dims, &extra, method, provider)?;
         assert_same_route(
             "dist_c2r_oop",
             (unified.input_pencil(), unified.output_pencil(), &extra),
@@ -496,7 +565,7 @@ where
         ws: MpiFftWorkspace<Complex<R>, 3, 2, R>,
     }
     let build = |seed_real_for_inv: bool| -> Result<State<R>, String> {
-        let plan = c2r_plan::<R>(topology, dims, &extra, method)?;
+        let plan = c2r_plan::<R>(topology, dims, &extra, method, provider)?;
         let mut spec_src =
             PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_c())
                 .map_err(|e| e.to_string())?;
@@ -544,6 +613,9 @@ where
 
 /// The suite's declared `fftw` + R2R/DHT blind spot, recorded as the skip note.
 const FFTW_REAL_SAME_SKIP: &str = "unified-engine fftw R2R/DHT lands in E2";
+
+/// The legacy route's note for a row whose provider is not available on every rank.
+const FFTW_UNAVAILABLE_SKIP: &str = "fftw runtime unavailable";
 
 /// The real-to-real cells this module claims on [`MpiFftPlan`].
 #[derive(Clone, Copy)]

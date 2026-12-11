@@ -695,6 +695,11 @@ fn execute_suite(subcmd: &str, cli: CliArgs) -> Result<(), String> {
 
     let rows = rotated_rows(&cli.rows, if subcmd == "run" { cli.rotate_rows } else { 0 });
     let is_dist = cli.regime.starts_with("dist");
+    // Fail closed before MPI starts and before any provider is loaded.
+    #[cfg(measured_tenferro)]
+    if is_dist {
+        distributed::reject_mixed_native_split(&cli.families, &rows)?;
+    }
     let need_local_mpi = !is_dist && cli.families.iter().any(|f| f == "local_transpose");
     let universe = if is_dist || need_local_mpi {
         Some(mpi::initialize().ok_or("MPI must not already be initialized")?)
@@ -706,7 +711,7 @@ fn execute_suite(subcmd: &str, cli: CliArgs) -> Result<(), String> {
         let world = universe.as_ref().expect("MPI initialized").world();
         let rank = world.rank();
         let observed_cpus = verify_collective_cpus_allowed(&world)?;
-        let local_fftw = u8::from(local::fftw_available());
+        let local_fftw = u8::from(distributed::fftw_available());
         let mut min_fftw = 1_u8;
         world.all_reduce_into(&local_fftw, &mut min_fftw, SystemOperation::min());
         let fftw_ok = min_fftw == 1;

@@ -414,10 +414,16 @@ fn cell_method(family: &str) -> TransposeMethod {
 
 /// Charges the gate cell for its transport allocation windows, which stay outside the FFT
 /// engine under test.
+///
+/// `use_fftw` only builds the route's layout helper, so it names the legacy plan shape the
+/// transport edges come from. A cell that runs on the unified engine passes `false`: its
+/// payload types and layouts are the same, and building a legacy native plan beside a
+/// unified native plan in one process is what `E0`/`E1` forbid.
 fn with_transport_allocs<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
     spec: DistCellSpec<'_>,
+    use_fftw: bool,
     outcome: CellOutcome,
 ) -> Result<CellOutcome, String>
 where
@@ -432,7 +438,7 @@ where
             spec.shape.dims3()?,
             &cell_extra(spec)?,
             cell_method(spec.family),
-            spec.row == "fftw",
+            use_fftw,
             spec.family,
         )?;
         g.transport_fwd_by_rank = tfwd;
@@ -520,7 +526,7 @@ where
         other => Err(format!("unknown distributed family {other:?}")),
     }?;
 
-    with_transport_allocs::<R>(world, topology, spec, outcome)
+    with_transport_allocs::<R>(world, topology, spec, spec.row == "fftw", outcome)
 }
 
 #[cfg(not(measured_tenferro))]
@@ -549,9 +555,61 @@ where
     Complex<R>: Equivalence + tenferro_tensor::TensorScalar,
 {
     match unified::run_matched::<R>(world, topology, spec)? {
-        Some(outcome) => with_transport_allocs::<R>(world, topology, spec, outcome),
+        // A unified cell's transport calibration uses the CPU layout helper, never the
+        // legacy `with_fftw` plan, so one process holds no legacy native plan beside it.
+        Some(outcome) => with_transport_allocs::<R>(world, topology, spec, false, outcome),
         None => run_legacy_distributed_cell::<R>(world, topology, spec),
     }
+}
+
+/// Whether this build can run the `fftw` row, agreed by the caller across ranks.
+///
+/// `T0` asks the legacy local plans, which is the provider its native cells build. The
+/// candidate asks tenferro, which threads the same provider into every unified plan, and
+/// must not reach the legacy caller because that caller builds a legacy native plan.
+#[cfg(not(measured_tenferro))]
+pub fn fftw_available() -> bool {
+    crate::local::fftw_available()
+}
+
+/// The tenferro provider probe: loading it creates no plan.
+#[cfg(measured_tenferro)]
+pub fn fftw_available() -> bool {
+    pencil_fft::Fftw::load(
+        pencil_fft::FftwPlanning::Estimate,
+        std::num::NonZeroUsize::MIN,
+    )
+    .is_ok()
+}
+
+/// Rejects a distributed family list whose `fftw` row would put a legacy native plan and a
+/// unified native plan in one process.
+///
+/// `pbench-launch` runs those two routes in separate MPI child processes instead, so this
+/// only fires on a hand-written `mpiexec pbench` invocation, and it fires before anything
+/// loads the provider.
+#[cfg(measured_tenferro)]
+pub fn reject_mixed_native_split(families: &[String], rows: &[String]) -> Result<(), String> {
+    if !rows.iter().any(|row| row == "fftw") {
+        return Ok(());
+    }
+    // `pbench-launch`'s grouping: the legacy mixed families and everything else.
+    let (legacy, unified): (Vec<&String>, Vec<&String>) = families
+        .iter()
+        .partition(|family| legacy_native_family(family));
+    if legacy.is_empty() || unified.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "--rows fftw over {legacy:?} and {unified:?} would plan legacy and unified native \
+         FFTW in one MPI process; run the two groups as separate launches"
+    ))
+}
+
+/// The families `pbench-launch` keeps on the legacy native route.
+#[cfg(measured_tenferro)]
+fn legacy_native_family(family: &str) -> bool {
+    family.starts_with("dist_mixed_")
 }
 
 pub fn make_topology_2d(
