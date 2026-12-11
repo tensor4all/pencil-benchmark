@@ -1,9 +1,8 @@
 //! Candidate-only `MpiFftPlan` arms of the distributed cells whose dtype and shape match
 //! an existing legacy workload.
 //!
-//! `run_distributed_cell` is the only caller. Every arm here keeps the legacy cell key,
-//! seeding, oracles and measurement harness, so `T0` and the candidate differ in the FFT
-//! provider alone. A cell that this module does not claim stays on the legacy dispatch.
+//! Every arm keeps the legacy cell key, seeding, oracles, and measurement harness.
+//! A cell this module does not claim stays on the legacy dispatch.
 //!
 //! The `fftw` row of a claimed spectral cell runs here too, on a plan built over an engine
 //! carrying tenferro's FFTW provider, so one candidate process never holds both a native
@@ -690,8 +689,7 @@ impl RealSame {
     }
 }
 
-/// Applies one normalization pass to the inverse output, which is where the legacy plan
-/// divides too. This stays in the measured pair, so it is never subtracted from the timing.
+/// Normalizes the inverse output inside the measured pair.
 fn scale_real<R: BenchScalar>(values: &mut [R], scale: f64) {
     for value in values {
         *value = R::from_f64(R::to_f64(*value) * scale);

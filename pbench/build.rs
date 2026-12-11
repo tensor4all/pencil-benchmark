@@ -8,7 +8,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PBENCH_MEASURED_API");
     println!("cargo:rustc-check-cfg=cfg(measured_tenferro)");
     match std::env::var("PBENCH_MEASURED_API") {
-        // Unset keeps plain `cargo` builds on the committed `T0` fixture.
         Err(std::env::VarError::NotPresent) => {}
         Ok(name) if name == "t0-local" => {}
         Ok(name) if name == "tenferro" => println!("cargo:rustc-cfg=measured_tenferro"),

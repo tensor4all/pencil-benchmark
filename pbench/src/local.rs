@@ -845,8 +845,8 @@ fn eval_c2c_nd_inplace<R: BenchScalar + FftReal + NdC2cScalar>(
     )
 }
 
-/// Plan state for one measured `c2c_nd_inplace` arm: identical shape, buffer, normalization,
-/// and reused-across-calls lifetime, so the two arms differ only in the FFT provider.
+/// Plan state for one `c2c_nd_inplace` arm. Both arms use the same shape, input,
+/// and normalization, and keep their plan and buffer across calls.
 ///
 /// `window` is the gate window that hands the plan its empty engine, so the candidate arm can
 /// price that engine separately from everything the plan adds on top of it.

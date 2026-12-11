@@ -114,7 +114,7 @@ def run_child(pbench, ranks, argv):
 
 
 def report_stdout(child_stdout, subcmd, ranks):
-    """Keeps one `verify` sentinel; forwards anything else unchanged."""
+    """Reads the `verify` child count; forwards stdout for other commands."""
     if subcmd != "verify":
         if child_stdout:
             sys.stdout.write(child_stdout)
@@ -275,9 +275,8 @@ def main():
             if subcmd == "gates":
                 compose_gates(paths, order, final_out)
             else:
-                # ponytail: compose and validate both outputs in memory first, then
-                # publish the affinity sidecar and the CSV last, so a rejected run
-                # never overwrites the caller's previous final CSV.
+                # ponytail: validate both outputs before replacing the sidecar and CSV.
+                # Child or validation failure leaves the previous CSV untouched.
                 text = compose_csv([read_csv_parts(path) for path in paths], order)
                 affinity = compose_affinity(
                     paths[0] + ".affinity", paths[1] + ".affinity"

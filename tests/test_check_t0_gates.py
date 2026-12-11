@@ -3332,8 +3332,7 @@ class CheckT0GatesContractTests(unittest.TestCase):
             base_dist = repo / "base_dist"
             write_declared_suite_run(repo, base_dist, "mini-dist", peak_bytes=500_000)
 
-            # A candidate whose raw peak exceeds T0 by 4% but whose plan-only peak does not:
-            # the first window pays the empty engine, the second does not.
+            # The raw peak exceeds T0 by 4%. Both windows retain an empty engine.
             cand = repo / "cand"
             cand_raw = 520_000
             write_declared_suite_run(
@@ -3382,8 +3381,8 @@ class CheckT0GatesContractTests(unittest.TestCase):
                 any(f"[raw candidate {cand_raw} B" in line for line in l_off), l_off
             )
 
-            # Adjusted scope: the biggest constructor peak of the two windows still counts, so
-            # a plan-only peak above T0 fails even with the flag on.
+            # The constructor gives the raw maximum, but 540,000 - 11,696 B still
+            # exceeds the 510,000 B adjusted limit.
             cand_ctor_dominant = repo / "cand_ctor_dominant"
             write_declared_suite_run(
                 repo,

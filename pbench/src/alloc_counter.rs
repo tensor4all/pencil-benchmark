@@ -151,8 +151,8 @@ pub fn reset_window() -> AllocSnapshot {
     GLOBAL_STATE.reset_window()
 }
 
-/// One gate window's empty `CpuEngine` construction cost, as increments over the window's
-/// first `live_bytes` baseline.
+/// Peaks on either side of `CpuEngine::serial()` relative to the window start.
+/// Retained bytes are the live-byte increase during the constructor alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuEnginePeak {
     pub constructor_peak_bytes: usize,

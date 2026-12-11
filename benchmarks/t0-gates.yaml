@@ -90,9 +90,9 @@ thresholds:
   max_peak_rust_live_bytes_ratio: 1.02
   # #235 E0: a gate window that hands its plan a fresh empty `CpuEngine` records that
   # constructor's peak and retained bytes plus the peak after it, per rank and per window
-  # (`cpu_engine_peak_windows`). `true` judges the memory ratio on the recorded peak minus
-  # the empty engine's retained bytes; `false` (the default, so existing schema and
-  # historical evidence stay valid) ignores the field and keeps the raw `1.02` comparison.
+  # (`cpu_engine_peak_windows`). `true` subtracts retained bytes from each after-constructor
+  # peak before taking the maximum. `false` (the default) compares raw peaks. Both settings
+  # validate splits when present.
   exclude_empty_cpu_engine_live_bytes: true
   # Median across iterations of per-iteration max wall time across MPI ranks vs T0 (+5%)
   # on all representative regimes (local-1d, local-3d, dist-3d). Only the declared tiny edge

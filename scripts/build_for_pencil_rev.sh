@@ -58,9 +58,8 @@ fi
 FEATURES="${BENCH_FEATURES:-}"
 feature_flag=(); [[ -n "$FEATURES" ]] && feature_flag=(--features "$FEATURES")
 
-# Resolve the measured `c2c_nd_inplace` backend and stage a throwaway workspace so the shared
-# checkout's Cargo.lock is never rewritten: the staged root manifest, `pbench` manifest/src/build
-# script, and the measured checkout's lockfile are the only inputs.
+# Stage the harness with the measured checkout's lockfile so the build does not
+# rewrite the committed Cargo.lock.
 mkdir -p "$PROJECT_DIR/target"
 ws_dir="$(mktemp -d "$PROJECT_DIR/target/pbench-stage.XXXXXX")"
 meta_file="$(mktemp)"
@@ -561,8 +560,7 @@ cp "$ws_dir/Cargo.lock" "$stage_dir/Cargo.lock.resolved"
 chmod 644 "$tmp_tlock" "$stage_dir/Cargo.lock.resolved"
 mv -f "$tmp_tlock" "$target/Cargo.lock.resolved"
 
-# The split reporter is embedded below, so the archived launcher executes nothing outside
-# itself.
+# Embed the split reporter's Python source in the archived launcher.
 split_launcher_py="$PROJECT_DIR/pbench/launcher/split_launch.py"
 [[ -f "$split_launcher_py" ]] || {
     echo "ERROR: $split_launcher_py is missing" >&2; exit 1; }
@@ -573,9 +571,6 @@ cat <<EOF
 # Generated launcher for pencil-rs $rev (pbench_elf_sha256: $elf_sha, resolved_lock_sha256: $lock_sha).
 # Dispatches local regimes directly in-process and distributed regimes via mpiexec
 # inside pinned.sh's inherited taskset CPU affinity (--bind-to none).
-# A distributed run whose fftw row spans the legacy mixed families and the rest runs as two
-# MPI child processes and composes one result, because one process must not hold both a
-# legacy native FFT plan and a unified native FFT plan.
 set -euo pipefail
 HERE="\$(cd "\$(dirname "\$0")" && pwd)"
 EXPECTED_ELF_SHA="$elf_sha"
