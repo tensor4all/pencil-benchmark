@@ -108,13 +108,14 @@ where
     R: FftReal,
     Complex<R>: Equivalence + TensorScalar,
 {
+    let engine = engine(provider, window);
     let input = Pencil::new_default(Arc::clone(topology), dims).map_err(|e| e.to_string())?;
     MpiFftPlan::fftn_with_engine(
         input,
         extra.clone(),
         &FftnOptions::default(),
         layout(method),
-        engine(provider, window),
+        engine,
     )
     .map_err(|e| e.to_string())
 }
@@ -131,6 +132,7 @@ where
     R: FftReal + TensorScalar,
     Complex<R>: Equivalence + TensorScalar,
 {
+    let engine = engine(provider, window);
     let input = Pencil::new_default(Arc::clone(topology), dims).map_err(|e| e.to_string())?;
     // The real axis is listed last, so axis 0 is the reduction axis, as in `R2cPlan`.
     MpiFftPlan::rfftn_with_engine(
@@ -138,7 +140,7 @@ where
         extra.clone(),
         &FftnOptions::default().axes(vec![1, 2, 0]),
         layout(method),
-        engine(provider, window),
+        engine,
     )
     .map_err(|e| e.to_string())
 }
@@ -155,6 +157,7 @@ where
     R: FftReal + TensorScalar,
     Complex<R>: Equivalence + TensorScalar,
 {
+    let engine = engine(provider, window);
     let complex_shape = [dims[0] / 2 + 1, dims[1], dims[2]];
     let input =
         Pencil::new_default(Arc::clone(topology), complex_shape).map_err(|e| e.to_string())?;
@@ -168,7 +171,7 @@ where
             .shape(Some(vec![dims[1], dims[2], dims[0]]))
             .norm(FftNorm::Forward),
         layout(method),
-        engine(provider, window),
+        engine,
     )
     .map_err(|e| e.to_string())
 }

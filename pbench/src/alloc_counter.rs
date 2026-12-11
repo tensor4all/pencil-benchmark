@@ -178,16 +178,15 @@ impl PeakWindow {
         }
     }
 
-    /// Prices `build` (an empty engine construction) on its own, then restarts the
-    /// high-water mark so the plan, workspace and execution that follow are measured on top
-    /// of what the engine retains instead of inside it.
+    /// Captures the empty engine before the plan allocates shapes or buffers.
     #[cfg(measured_tenferro)]
-    pub fn capture_engine<T>(&mut self, build: impl FnOnce() -> T) -> T {
-        let engine = build();
+    fn capture_engine(&mut self) -> tenferro_cpu::CpuEngine {
+        let before = snapshot();
+        let engine = tenferro_cpu::CpuEngine::serial();
         let now = snapshot();
         self.engine = Some(CpuEnginePeak {
             constructor_peak_bytes: now.peak_live_bytes.saturating_sub(self.base_live_bytes),
-            constructor_retained_bytes: now.live_bytes.saturating_sub(self.base_live_bytes),
+            constructor_retained_bytes: now.live_bytes.saturating_sub(before.live_bytes),
             after_constructor_peak_bytes: 0,
         });
         reset_window();
@@ -216,7 +215,7 @@ impl PeakWindow {
 #[cfg(measured_tenferro)]
 pub fn capture_empty_cpu_engine(window: Option<&mut PeakWindow>) -> tenferro_cpu::CpuEngine {
     match window {
-        Some(window) => window.capture_engine(tenferro_cpu::CpuEngine::serial),
+        Some(window) => window.capture_engine(),
         None => tenferro_cpu::CpuEngine::serial(),
     }
 }
