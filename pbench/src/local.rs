@@ -9,9 +9,11 @@ use num_complex::Complex;
 use pencil_array::{
     AxisPermutation, ExtraShape, LocalTransposePlan, MpiTopology, Pencil, PencilArray,
 };
+#[cfg(not(measured_tenferro))]
+use pencil_fft::LocalC2cNdPlan;
 use pencil_fft::{
-    FftReal, LocalC2cNdPlan, LocalC2cPlan, LocalDhtPlan, LocalR2cPlan, LocalR2rPlan, PlanOptions,
-    R2rKind, R2rScalar,
+    FftReal, LocalC2cPlan, LocalDhtPlan, LocalR2cPlan, LocalR2rPlan, PlanOptions, R2rKind,
+    R2rScalar,
 };
 
 use crate::alloc_counter;
@@ -31,7 +33,7 @@ pub fn run_local_cell<R>(
     mode: Mode,
 ) -> Result<CellOutcome, String>
 where
-    R: BenchScalar + FftReal + R2rScalar<Real = R>,
+    R: BenchScalar + FftReal + R2rScalar<Real = R> + NdC2cScalar,
 {
     let use_fftw = match row {
         "rustfft" => false,
@@ -805,7 +807,7 @@ fn check_local_3d_fourier_mode<R: BenchScalar>(
     Ok(())
 }
 
-fn eval_c2c_nd_inplace<R: BenchScalar + FftReal>(
+fn eval_c2c_nd_inplace<R: BenchScalar + FftReal + NdC2cScalar>(
     dims: [usize; 3],
     batch: usize,
     mode: Mode,
@@ -813,26 +815,154 @@ fn eval_c2c_nd_inplace<R: BenchScalar + FftReal>(
     let shape = [dims[0], dims[1], dims[2], batch];
     let total: usize = shape.iter().product();
     let vol = dims[0] * dims[1] * dims[2];
-    struct State<R: FftReal> {
-        plan: LocalC2cNdPlan<R>,
-        buf: Vec<Complex<R>>,
-    }
-    let build = || -> Result<State<R>, String> {
-        let plan =
-            LocalC2cNdPlan::<R>::new_col_major(&shape, &[0, 1, 2]).map_err(|e| e.to_string())?;
-        let buf = (0..total).map(R::sample_complex).collect();
-        Ok(State { plan, buf })
-    };
+    let build = || R::nd_build(shape, total);
 
     measure_local_nd(
         mode,
         build,
         build,
-        |s| s.plan.forward(&mut s.buf).map_err(|e| e.to_string()),
-        |s| check_local_3d_fourier_mode::<R>(dims, &s.buf),
-        |s| s.plan.inverse(&mut s.buf).map_err(|e| e.to_string()),
-        |s| R::check_complex_fn("c2c_nd_inplace", &s.buf, total, R::sample_complex, vol),
+        R::nd_forward,
+        |s| check_local_3d_fourier_mode::<R>(dims, R::nd_buf(s)),
+        R::nd_inverse,
+        |s| {
+            R::check_complex_fn(
+                "c2c_nd_inplace",
+                R::nd_buf(s),
+                total,
+                R::sample_complex,
+                vol,
+            )
+        },
     )
+}
+
+/// Plan state for one measured `c2c_nd_inplace` arm: identical shape, buffer, normalization,
+/// and reused-across-calls lifetime, so the two arms differ only in the FFT provider.
+pub(crate) trait NdC2cScalar: Sized {
+    type State;
+    fn nd_build(shape: [usize; 4], total: usize) -> Result<Self::State, String>;
+    fn nd_buf(state: &Self::State) -> &[Complex<Self>];
+    fn nd_forward(state: &mut Self::State) -> Result<(), String>;
+    fn nd_inverse(state: &mut Self::State) -> Result<(), String>;
+}
+
+/// `T0` arm: `LocalC2cNdPlan` over the same `[n0, n1, n2, batch]` column-major buffer.
+#[cfg(not(measured_tenferro))]
+impl<R: BenchScalar + FftReal> NdC2cScalar for R {
+    type State = T0NdState<R>;
+
+    fn nd_build(shape: [usize; 4], total: usize) -> Result<Self::State, String> {
+        let plan =
+            LocalC2cNdPlan::<R>::new_col_major(&shape, &[0, 1, 2]).map_err(|e| e.to_string())?;
+        let buf = (0..total).map(R::sample_complex).collect();
+        Ok(T0NdState { plan, buf })
+    }
+
+    fn nd_buf(state: &Self::State) -> &[Complex<R>] {
+        &state.buf
+    }
+
+    fn nd_forward(state: &mut Self::State) -> Result<(), String> {
+        state
+            .plan
+            .forward(&mut state.buf)
+            .map_err(|e| e.to_string())
+    }
+
+    fn nd_inverse(state: &mut Self::State) -> Result<(), String> {
+        state
+            .plan
+            .inverse(&mut state.buf)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(not(measured_tenferro))]
+pub(crate) struct T0NdState<R: FftReal> {
+    plan: LocalC2cNdPlan<R>,
+    buf: Vec<Complex<R>>,
+}
+
+/// Candidate arm: tenferro's in-place N-D C2C over a borrowed column-major view. The
+/// `TensorScalar` bound lives on this impl because a `#[cfg]`'d where-clause is unstable.
+#[cfg(measured_tenferro)]
+impl<R> NdC2cScalar for R
+where
+    R: BenchScalar + FftReal,
+    Complex<R>: tenferro_tensor::TensorScalar,
+{
+    type State = TenferroNdState<R>;
+
+    fn nd_build(shape: [usize; 4], total: usize) -> Result<Self::State, String> {
+        Ok(TenferroNdState {
+            engine: tenferro_cpu::CpuEngine::serial(),
+            fft: tenferro_fft::FftExecutor::default(),
+            // `Backward` is the declared `LocalC2cNdPlan` normalization: unnormalized
+            // forward, inverse divided by the transformed volume.
+            options: tenferro_fft::FftnOptions::default()
+                .axes(vec![0, 1, 2])
+                .norm(tenferro_fft::FftNorm::Backward),
+            shape,
+            strides: [
+                1,
+                shape[0] as isize,
+                (shape[0] * shape[1]) as isize,
+                (shape[0] * shape[1] * shape[2]) as isize,
+            ],
+            buf: (0..total).map(R::sample_complex).collect(),
+        })
+    }
+
+    fn nd_buf(state: &Self::State) -> &[Complex<R>] {
+        &state.buf
+    }
+
+    fn nd_forward(state: &mut Self::State) -> Result<(), String> {
+        state.run(true)
+    }
+
+    fn nd_inverse(state: &mut Self::State) -> Result<(), String> {
+        state.run(false)
+    }
+}
+
+#[cfg(measured_tenferro)]
+pub(crate) struct TenferroNdState<R: FftReal> {
+    engine: tenferro_cpu::CpuEngine,
+    fft: tenferro_fft::FftExecutor,
+    options: tenferro_fft::FftnOptions,
+    shape: [usize; 4],
+    strides: [isize; 4],
+    buf: Vec<Complex<R>>,
+}
+
+#[cfg(measured_tenferro)]
+impl<R> TenferroNdState<R>
+where
+    R: FftReal,
+    Complex<R>: tenferro_tensor::TensorScalar,
+{
+    fn run(&mut self, forward: bool) -> Result<(), String> {
+        use tenferro_tensor::{TypedTensorViewMut, TypedTensorWrite};
+
+        let Self {
+            engine,
+            fft,
+            options,
+            shape,
+            strides,
+            buf,
+        } = self;
+        let view = TypedTensorViewMut::from_slice(*shape, *strides, 0, &mut buf[..])
+            .map_err(|e| e.to_string())?;
+        let data = TypedTensorWrite::from_view(view).into_tensor_write();
+        let result = if forward {
+            fft.fftn_in_place(data, options, engine)
+        } else {
+            fft.ifftn_in_place(data, options, engine)
+        };
+        result.map_err(|e| e.to_string())
+    }
 }
 
 fn eval_local_transpose_3d<R: BenchScalar + FftReal>(
@@ -947,18 +1077,18 @@ mod tests {
         let dims = [32_usize, 32, 32];
         let shape = [dims[0], dims[1], dims[2], 1];
         let total: usize = shape.iter().product();
-        let mut plan = LocalC2cNdPlan::<f32>::new_col_major(&shape, &[0, 1, 2]).unwrap();
-        let mut buf: Vec<Complex<f32>> = (0..total).map(f32::sample_complex).collect();
-        plan.forward(&mut buf).unwrap();
-        assert!(check_local_3d_fourier_mode::<f32>(dims, &buf).is_ok());
+        let mut st = f32::nd_build(shape, total).unwrap();
+        f32::nd_forward(&mut st).unwrap();
+        let buf = f32::nd_buf(&st);
+        assert!(check_local_3d_fourier_mode::<f32>(dims, buf).is_ok());
 
         let idx_123 = 1 + dims[0] * (2 + dims[1] * 3);
         let idx_321 = 3 + dims[0] * (2 + dims[1]);
-        let mut swapped = buf.clone();
+        let mut swapped = buf.to_vec();
         swapped.swap(idx_123, idx_321);
         assert!(check_local_3d_fourier_mode::<f32>(dims, &swapped).is_err());
 
-        let mut zeroed = buf;
+        let mut zeroed = buf.to_vec();
         zeroed[idx_123] = Complex::new(0.0, 0.0);
         assert!(check_local_3d_fourier_mode::<f32>(dims, &zeroed).is_err());
     }

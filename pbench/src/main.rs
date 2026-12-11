@@ -27,6 +27,13 @@ use mpi::collective::{CommunicatorCollectives, Root, SystemOperation};
 use mpi::topology::{Communicator, SimpleCommunicator};
 use num_complex::Complex;
 
+/// Measured `c2c_nd_inplace` backend compiled in, as `pbench-launch info` reports it.
+pub const MEASURED_API: &str = if cfg!(measured_tenferro) {
+    "tenferro"
+} else {
+    "t0-local"
+};
+
 #[derive(Clone, Copy, Debug)]
 pub enum Mode {
     Verify,
@@ -1072,6 +1079,7 @@ fn main() -> ExitCode {
                 "build.codegen_sha256={}",
                 option_env!("PBENCH_CODEGEN_SHA256").unwrap_or("unknown")
             );
+            println!("build.measured_api={MEASURED_API}");
             ExitCode::SUCCESS
         }
         "verify" | "run" | "gates" => {
