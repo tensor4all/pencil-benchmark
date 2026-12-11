@@ -88,6 +88,16 @@ thresholds:
   # Max across MPI ranks of per-rank peak Rust-owned live bytes over
   # plan + workspace + steady-state execution window vs T0 (+2%).
   max_peak_rust_live_bytes_ratio: 1.02
+  # #235 E0: a gate window that hands its plan a fresh empty `CpuEngine` records that
+  # constructor's peak and retained bytes plus the peak after it, per rank and per window
+  # (`cpu_engine_peak_windows`). `true` subtracts retained bytes from each after-constructor
+  # peak before taking the maximum. `false` (the default) compares raw peaks. Both settings
+  # validate splits when present.
+  exclude_empty_cpu_engine_live_bytes: true
+  # E0 only. In CI, both this pin and the calibration file come from the trusted policy ref.
+  e0_fft_memory_calibration:
+    candidate_commit: b4fa9b03bef4e0448cf1eb0bb3b685075eadd4cf
+    sha256: 8f1673d06d9889b4cf0196cda51004269e8a04105c31a7f88d6052ab24a75c72
   # Median across iterations of per-iteration max wall time across MPI ranks vs T0 (+5%)
   # on all representative regimes (local-1d, local-3d, dist-3d). Only the declared tiny edge
   # regimes (length-1 and 12^3 rank-9 smoke) add +0.05 ms slack so sub-100 us MPI barrier

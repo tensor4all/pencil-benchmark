@@ -21,7 +21,10 @@ use pencil_fft::{
 };
 
 use crate::alloc_counter;
-use crate::{BenchScalar, CellOutcome, GateMetrics, Mode, ShapeSpec};
+use crate::{BenchScalar, CellOutcome, CpuEnginePeakWindows, GateMetrics, Mode, ShapeSpec};
+
+#[cfg(measured_tenferro)]
+mod unified;
 
 fn process_grid_2d(size: usize) -> [usize; 2] {
     let mut p0 = 1;
@@ -65,6 +68,57 @@ fn gather_ranks_u64(world: &SimpleCommunicator, local: u64) -> Vec<usize> {
         world.process_at_rank(0).gather_into(&local);
         Vec::new()
     }
+}
+
+/// Rank-ordered empty-`CpuEngine` footprint of one gate window, or `None` when the window
+/// built no engine. Every rank must agree on that presence, and the gather runs only when it
+/// is present.
+fn gather_engine_peaks(
+    world: &SimpleCommunicator,
+    local: Option<alloc_counter::CpuEnginePeak>,
+) -> Result<Option<Vec<alloc_counter::CpuEnginePeak>>, String> {
+    let present = u64::from(local.is_some());
+    let mut min_present = present;
+    let mut max_present = present;
+    world.all_reduce_into(&present, &mut min_present, SystemOperation::min());
+    world.all_reduce_into(&present, &mut max_present, SystemOperation::max());
+    if min_present != max_present {
+        return Err(
+            "cpu_engine_peak_windows presence differs across MPI ranks for one gate window"
+                .to_string(),
+        );
+    }
+    let Some(local) = local else {
+        return Ok(None);
+    };
+    const WORDS: usize = 5;
+    let send = [
+        local.constructor_peak_bytes as u64,
+        local.constructor_retained_bytes as u64,
+        local.after_constructor_peak_bytes as u64,
+        local.before_plan_ready_peak_bytes as u64,
+        local.fftw_install_retained_bytes as u64,
+    ];
+    let root = world.process_at_rank(0);
+    let peaks = if world.rank() == 0 {
+        let mut recv = vec![0_u64; WORDS * world.size() as usize];
+        root.gather_into_root(&send[..], &mut recv[..]);
+        recv.as_chunks::<WORDS>()
+            .0
+            .iter()
+            .map(|w| alloc_counter::CpuEnginePeak {
+                constructor_peak_bytes: w[0] as usize,
+                constructor_retained_bytes: w[1] as usize,
+                after_constructor_peak_bytes: w[2] as usize,
+                before_plan_ready_peak_bytes: w[3] as usize,
+                fftw_install_retained_bytes: w[4] as usize,
+            })
+            .collect()
+    } else {
+        root.gather_into(&send[..]);
+        Vec::new()
+    };
+    Ok(Some(peaks))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -393,7 +447,58 @@ pub struct DistCellSpec<'a> {
     pub mode: Mode,
 }
 
-pub fn run_distributed_cell<R>(
+fn cell_extra(spec: DistCellSpec<'_>) -> Result<ExtraShape, String> {
+    if spec.family.contains("rank9") {
+        ExtraShape::new([spec.batch, 1, 1, 1, 1, 1]).map_err(|e| e.to_string())
+    } else {
+        ExtraShape::new([spec.batch]).map_err(|e| e.to_string())
+    }
+}
+
+fn cell_method(family: &str) -> TransposeMethod {
+    if family.ends_with("_p2p") {
+        TransposeMethod::PointToPoint
+    } else {
+        TransposeMethod::AllToAllv
+    }
+}
+
+/// Charges the gate cell for its transport allocation windows, which stay outside the FFT
+/// engine under test.
+///
+/// `use_fftw` only builds the route's layout helper, so it names the legacy plan shape the
+/// transport edges come from. A cell that runs on the unified engine passes `false`: its
+/// payload types and layouts are the same, and building a legacy native plan beside a
+/// unified native plan in one process is what `E0`/`E1` forbid.
+fn with_transport_allocs<R>(
+    world: &SimpleCommunicator,
+    topology: &Arc<MpiTopology<2>>,
+    spec: DistCellSpec<'_>,
+    use_fftw: bool,
+    outcome: CellOutcome,
+) -> Result<CellOutcome, String>
+where
+    R: BenchScalar + FftReal + Equivalence,
+    Complex<R>: Equivalence,
+{
+    let mut outcome = outcome;
+    if let CellOutcome::Gates(ref mut g) = outcome {
+        let (tfwd, tinv) = measure_route_transport_allocs::<R>(
+            world,
+            topology,
+            spec.shape.dims3()?,
+            &cell_extra(spec)?,
+            cell_method(spec.family),
+            use_fftw,
+            spec.family,
+        )?;
+        g.transport_fwd_by_rank = tfwd;
+        g.transport_inv_by_rank = tinv;
+    }
+    Ok(outcome)
+}
+
+fn run_legacy_distributed_cell<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
     spec: DistCellSpec<'_>,
@@ -432,8 +537,7 @@ where
         TransposeMethod::AllToAllv
     };
 
-    let extra_for_transport = extra.clone();
-    let mut outcome = match family {
+    let outcome = match family {
         "dist_c2c_a2a" | "dist_c2c_p2p" | "dist_c2c_rank9_a2a" | "dist_c2c_rank9_p2p" => {
             eval_dist_c2c_oop::<R>(world, topology, dims, extra, method, use_fftw, mode)
         }
@@ -473,20 +577,90 @@ where
         other => Err(format!("unknown distributed family {other:?}")),
     }?;
 
-    if let CellOutcome::Gates(ref mut g) = outcome {
-        let (tfwd, tinv) = measure_route_transport_allocs::<R>(
-            world,
-            topology,
-            dims,
-            &extra_for_transport,
-            method,
-            use_fftw,
-            family,
-        )?;
-        g.transport_fwd_by_rank = tfwd;
-        g.transport_inv_by_rank = tinv;
+    with_transport_allocs::<R>(world, topology, spec, spec.row == "fftw", outcome)
+}
+
+#[cfg(not(measured_tenferro))]
+pub fn run_distributed_cell<R>(
+    world: &SimpleCommunicator,
+    topology: &Arc<MpiTopology<2>>,
+    spec: DistCellSpec<'_>,
+) -> Result<CellOutcome, String>
+where
+    R: BenchScalar + FftReal + R2rScalar<Real = R> + Equivalence,
+    Complex<R>: Equivalence,
+{
+    run_legacy_distributed_cell::<R>(world, topology, spec)
+}
+
+/// Candidate build: the CPU FFT cells claimed by the unified engine run on `MpiFftPlan`,
+/// the rest keeps the legacy dispatch.
+#[cfg(measured_tenferro)]
+pub fn run_distributed_cell<R>(
+    world: &SimpleCommunicator,
+    topology: &Arc<MpiTopology<2>>,
+    spec: DistCellSpec<'_>,
+) -> Result<CellOutcome, String>
+where
+    R: BenchScalar + FftReal + R2rScalar<Real = R> + Equivalence + tenferro_tensor::TensorScalar,
+    Complex<R>: Equivalence + tenferro_tensor::TensorScalar,
+{
+    match unified::run_matched::<R>(world, topology, spec)? {
+        // A unified cell's transport calibration uses the CPU layout helper, never the
+        // legacy `with_fftw` plan, so one process holds no legacy native plan beside it.
+        Some(outcome) => with_transport_allocs::<R>(world, topology, spec, false, outcome),
+        None => run_legacy_distributed_cell::<R>(world, topology, spec),
     }
-    Ok(outcome)
+}
+
+/// Whether this build can run the `fftw` row, agreed by the caller across ranks.
+///
+/// `T0` asks the legacy local plans, which is the provider its native cells build. The
+/// candidate asks tenferro, which threads the same provider into every unified plan, and
+/// must not reach the legacy caller because that caller builds a legacy native plan.
+#[cfg(not(measured_tenferro))]
+pub fn fftw_available() -> bool {
+    crate::local::fftw_available()
+}
+
+/// The tenferro provider probe: loading it creates no plan.
+#[cfg(measured_tenferro)]
+pub fn fftw_available() -> bool {
+    pencil_fft::Fftw::load(
+        pencil_fft::FftwPlanning::Estimate,
+        std::num::NonZeroUsize::MIN,
+    )
+    .is_ok()
+}
+
+/// Rejects a distributed family list whose `fftw` row would put a legacy native plan and a
+/// unified native plan in one process.
+///
+/// `pbench-launch` runs those two routes in separate MPI child processes instead, so this
+/// only fires on a hand-written `mpiexec pbench` invocation, and it fires before anything
+/// loads the provider.
+#[cfg(measured_tenferro)]
+pub fn reject_mixed_native_split(families: &[String], rows: &[String]) -> Result<(), String> {
+    if !rows.iter().any(|row| row == "fftw") {
+        return Ok(());
+    }
+    // `pbench-launch`'s grouping: the legacy mixed families and everything else.
+    let (legacy, unified): (Vec<&String>, Vec<&String>) = families
+        .iter()
+        .partition(|family| legacy_native_family(family));
+    if legacy.is_empty() || unified.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "--rows fftw over {legacy:?} and {unified:?} would plan legacy and unified native \
+         FFTW in one MPI process; run the two groups as separate launches"
+    ))
+}
+
+/// The families `pbench-launch` keeps on the legacy native route.
+#[cfg(measured_tenferro)]
+fn legacy_native_family(family: &str) -> bool {
+    family.starts_with("dist_mixed_")
 }
 
 pub fn make_topology_2d(
@@ -703,7 +877,7 @@ fn dist_timed_loop<P>(
 
 fn dist_measure_oop<P, V>(
     (world, mode): (&SimpleCommunicator, Mode),
-    build: impl Fn(bool) -> Result<P, String>,
+    build: impl Fn(bool, Option<&mut alloc_counter::PeakWindow>) -> Result<P, String>,
     prep_verify: impl FnOnce(&SimpleCommunicator, &P) -> Result<V, String>,
     mut step_fwd: impl FnMut(&mut P) -> Result<(), String>,
     verify_fwd: impl FnOnce(&SimpleCommunicator, &P, V) -> Result<(), String>,
@@ -713,9 +887,9 @@ fn dist_measure_oop<P, V>(
     match mode {
         Mode::Gates => {
             world.barrier();
-            let win1_base = alloc_counter::reset_window();
+            let mut win1 = alloc_counter::PeakWindow::start();
             let t_plan = Instant::now();
-            let mut st_fwd = build(false)?;
+            let mut st_fwd = build(false, Some(&mut win1))?;
             let plan_ms = allreduce_max_f64(world, t_plan.elapsed().as_secs_f64() * 1e3);
 
             world.barrier();
@@ -740,15 +914,13 @@ fn dist_measure_oop<P, V>(
             step_inv(&mut st_fwd)?;
             let post_win1 = alloc_counter::snapshot();
 
-            let peak_win1 = post_win1
-                .peak_live_bytes
-                .saturating_sub(win1_base.live_bytes) as u64;
+            let peak_win1 = win1.finish(post_win1);
             verify_roundtrip(world, &st_fwd)?;
             drop(st_fwd);
 
             world.barrier();
-            let win2_base = alloc_counter::reset_window();
-            let mut st_inv = build(true)?;
+            let mut win2 = alloc_counter::PeakWindow::start();
+            let mut st_inv = build(true, Some(&mut win2))?;
             world.barrier();
             let pre_i1 = alloc_counter::snapshot();
             step_inv(&mut st_inv)?;
@@ -768,9 +940,7 @@ fn dist_measure_oop<P, V>(
             let pre_pif2 = alloc_counter::snapshot();
             step_fwd(&mut st_inv)?;
             let post_pif2 = alloc_counter::snapshot();
-            let peak_win2 = post_pif2
-                .peak_live_bytes
-                .saturating_sub(win2_base.live_bytes) as u64;
+            let peak_win2 = win2.finish(post_pif2);
             drop(st_inv);
 
             let f1 = post_f1.alloc_calls.saturating_sub(pre_f1.alloc_calls) as u64;
@@ -789,7 +959,20 @@ fn dist_measure_oop<P, V>(
             let pifb1 = post_pif1.alloc_bytes.saturating_sub(pre_pif1.alloc_bytes) as u64;
             let ib2 = post_i2.alloc_bytes.saturating_sub(pre_i2.alloc_bytes) as u64;
             let pifb2 = post_pif2.alloc_bytes.saturating_sub(pre_pif2.alloc_bytes) as u64;
-            let local_peak = peak_win1.max(peak_win2);
+            let local_peak = peak_win1.0.max(peak_win2.0) as u64;
+            let cpu_engine_peak_windows = match (peak_win1.1, peak_win2.1) {
+                (Some(a), Some(b)) => Some(CpuEnginePeakWindows {
+                    forward_first: gather_engine_peaks(world, Some(a))?.unwrap_or_default(),
+                    inverse_first: Some(gather_engine_peaks(world, Some(b))?.unwrap_or_default()),
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err(
+                        "one out-of-place gate window built a CpuEngine and the other did not"
+                            .to_string(),
+                    );
+                }
+            };
 
             Ok(CellOutcome::Gates(Box::new(GateMetrics {
                 plan_ms,
@@ -814,10 +997,11 @@ fn dist_measure_oop<P, V>(
                 transport_fwd_by_rank: Vec::new(),
                 transport_inv_by_rank: Vec::new(),
                 max_rank_peak_live_bytes: allreduce_max_u64(world, local_peak) as usize,
+                cpu_engine_peak_windows,
             })))
         }
         Mode::Verify => {
-            let mut st = build(false)?;
+            let mut st = build(false, None)?;
             let vprep = prep_verify(world, &st)?;
             step_fwd(&mut st)?;
             verify_fwd(world, &st, vprep)?;
@@ -833,7 +1017,7 @@ fn dist_measure_oop<P, V>(
             })
         }
         Mode::Run { prime_ms, reps } => {
-            let mut st = build(false)?;
+            let mut st = build(false, None)?;
             let samples = dist_timed_loop(world, prime_ms, reps, &mut st, step_fwd, step_inv)?;
             Ok(CellOutcome::Timed(samples))
         }
@@ -842,7 +1026,7 @@ fn dist_measure_oop<P, V>(
 
 fn dist_measure_inplace<P, V>(
     (world, mode): (&SimpleCommunicator, Mode),
-    build: impl Fn() -> Result<P, String>,
+    build: impl Fn(Option<&mut alloc_counter::PeakWindow>) -> Result<P, String>,
     prep_verify: impl FnOnce(&SimpleCommunicator, &P) -> Result<V, String>,
     mut step_fwd: impl FnMut(&mut P) -> Result<(), String>,
     verify_fwd: impl FnOnce(&SimpleCommunicator, &P, V) -> Result<(), String>,
@@ -852,9 +1036,9 @@ fn dist_measure_inplace<P, V>(
     match mode {
         Mode::Gates => {
             world.barrier();
-            let win_base = alloc_counter::reset_window();
+            let mut window = alloc_counter::PeakWindow::start();
             let t_plan = Instant::now();
-            let mut st = build()?;
+            let mut st = build(Some(&mut window))?;
             let plan_ms = allreduce_max_f64(world, t_plan.elapsed().as_secs_f64() * 1e3);
 
             world.barrier();
@@ -879,8 +1063,7 @@ fn dist_measure_inplace<P, V>(
             step_inv(&mut st)?;
             let post_i2 = alloc_counter::snapshot();
 
-            let local_peak_delta =
-                post_i2.peak_live_bytes.saturating_sub(win_base.live_bytes) as u64;
+            let local_peak_delta = window.finish(post_i2);
             verify_roundtrip(world, &st)?;
 
             let f1 = post_f1.alloc_calls.saturating_sub(pre_f1.alloc_calls) as u64;
@@ -914,11 +1097,18 @@ fn dist_measure_inplace<P, V>(
                 post_inv_fwd_steady_bytes_by_rank: None,
                 transport_fwd_by_rank: Vec::new(),
                 transport_inv_by_rank: Vec::new(),
-                max_rank_peak_live_bytes: allreduce_max_u64(world, local_peak_delta) as usize,
+                max_rank_peak_live_bytes: allreduce_max_u64(world, local_peak_delta.0 as u64)
+                    as usize,
+                cpu_engine_peak_windows: gather_engine_peaks(world, local_peak_delta.1)?.map(
+                    |peaks| CpuEnginePeakWindows {
+                        forward_first: peaks,
+                        inverse_first: None,
+                    },
+                ),
             })))
         }
         Mode::Verify => {
-            let mut st = build()?;
+            let mut st = build(None)?;
             let vprep = prep_verify(world, &st)?;
             step_fwd(&mut st)?;
             verify_fwd(world, &st, vprep)?;
@@ -934,7 +1124,7 @@ fn dist_measure_inplace<P, V>(
             })
         }
         Mode::Run { prime_ms, reps } => {
-            let mut st = build()?;
+            let mut st = build(None)?;
             let samples = dist_timed_loop(world, prime_ms, reps, &mut st, step_fwd, step_inv)?;
             Ok(CellOutcome::Timed(samples))
         }
@@ -1055,7 +1245,9 @@ where
         dst: PencilArray<Complex<R>, 3, 2>,
         ws: C2cOutOfPlaceWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let base = C2cPlan::<R, 3, 2>::from_shape_with_method(
             Arc::clone(topology),
             dims,
@@ -1140,7 +1332,7 @@ where
     }
     dist_measure_inplace(
         (world, mode),
-        || {
+        |_window: Option<&mut alloc_counter::PeakWindow>| {
             let base = C2cPlan::<R, 3, 2>::from_shape_with_method(
                 Arc::clone(topology),
                 dims,
@@ -1365,7 +1557,9 @@ where
         dst: PencilArray<R, 3, 2>,
         ws: R2cWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let plan = make_plan()?;
         let mut src = plan.allocate_input().map_err(|e| e.to_string())?;
         let mut mid = plan.allocate_output().map_err(|e| e.to_string())?;
@@ -1458,7 +1652,9 @@ where
         spec_dst: PencilArray<Complex<R>, 3, 2>,
         ws: C2rWorkspace<R, 3, 2>,
     }
-    let build = |seed_real_for_inv: bool| -> Result<State<R>, String> {
+    let build = |seed_real_for_inv: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let plan = make_plan()?;
         let mut spec_src = plan.allocate_input().map_err(|e| e.to_string())?;
         let mut real_mid = plan.allocate_output().map_err(|e| e.to_string())?;
@@ -1520,7 +1716,9 @@ where
         dst: PencilArray<R, 3, 2>,
         ws: R2rWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let base = R2rPlan::<R, 3, 2>::from_shape_with_method(
             Arc::clone(topology),
             dims,
@@ -1608,7 +1806,7 @@ where
     }
     dist_measure_inplace(
         (world, mode),
-        || {
+        |_window: Option<&mut alloc_counter::PeakWindow>| {
             let base = R2rPlan::<R, 3, 2>::from_shape_with_method(
                 Arc::clone(topology),
                 dims,
@@ -1688,7 +1886,9 @@ where
         dst: PencilArray<R, 3, 2>,
         ws: R2rWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let base = DhtPlan::<R, 3, 2>::from_shape_with_method(
             Arc::clone(topology),
             dims,
@@ -1774,7 +1974,7 @@ where
     }
     dist_measure_inplace(
         (world, mode),
-        || {
+        |_window: Option<&mut alloc_counter::PeakWindow>| {
             let base = DhtPlan::<R, 3, 2>::from_shape_with_method(
                 Arc::clone(topology),
                 dims,
@@ -1860,7 +2060,9 @@ where
         dst: PencilArray<Complex<R>, 3, 2>,
         ws: MixedC2cWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let base = MixedC2cPlan::<R, 3, 2>::from_shape_with_method(
             Arc::clone(topology),
             dims,
@@ -1952,7 +2154,7 @@ where
     }
     dist_measure_inplace(
         (world, mode),
-        || {
+        |_window: Option<&mut alloc_counter::PeakWindow>| {
             let base = MixedC2cPlan::<R, 3, 2>::from_shape_with_method(
                 Arc::clone(topology),
                 dims,
@@ -2083,7 +2285,9 @@ where
         dst: PencilArray<R, 3, 2>,
         ws: MixedR2cWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let plan = make_plan()?;
         let mut src = plan.allocate_input().map_err(|e| e.to_string())?;
         let mut mid = plan.allocate_output().map_err(|e| e.to_string())?;

@@ -58,16 +58,74 @@ fi
 FEATURES="${BENCH_FEATURES:-}"
 feature_flag=(); [[ -n "$FEATURES" ]] && feature_flag=(--features "$FEATURES")
 
-# Seed resolution from $PENCIL_DIR/Cargo.lock so resolved provider versions match the
-# measured pencil-rs commit's lockfile reported by campaign-toolkit, then restore
-# pencil-benchmark's committed Cargo.lock on exit.
-lock_backup="$(mktemp)"
+# Stage the harness with the measured checkout's lockfile so the build does not
+# rewrite the committed Cargo.lock.
+mkdir -p "$PROJECT_DIR/target"
+ws_dir="$(mktemp -d "$PROJECT_DIR/target/pbench-stage.XXXXXX")"
 meta_file="$(mktemp)"
 patch_file="$(mktemp --suffix=.toml)"
-cp "$PROJECT_DIR/Cargo.lock" "$lock_backup"
-restore_lock() { cp "$lock_backup" "$PROJECT_DIR/Cargo.lock"; rm -f "$lock_backup" "$meta_file" "$patch_file"; }
-trap restore_lock EXIT
-cp "$PENCIL_DIR/Cargo.lock" "$PROJECT_DIR/Cargo.lock"
+codegen_env_file="$(mktemp)"
+cleanup() { rm -rf "$ws_dir"; rm -f "$meta_file" "$patch_file" "$codegen_env_file"; }
+trap cleanup EXIT
+cp "$PROJECT_DIR/Cargo.toml" "$ws_dir/Cargo.toml"
+mkdir -p "$ws_dir/pbench"
+cp "$PROJECT_DIR/pbench/Cargo.toml" "$ws_dir/pbench/Cargo.toml"
+cp "$PROJECT_DIR/pbench/build.rs" "$ws_dir/pbench/build.rs"
+cp -R "$PROJECT_DIR/pbench/src" "$ws_dir/pbench/src"
+cp "$PENCIL_DIR/Cargo.lock" "$ws_dir/Cargo.lock"
+
+# Candidate arm only: take the three tenferro crates as direct dependencies of the staged pbench
+# manifest, at the source and revision the measured checkout itself declares.
+measured_api="$(python3 - "$PENCIL_DIR" "$ws_dir/pbench/Cargo.toml" <<'PY'
+import json, pathlib, re, sys, tomllib
+
+pdir = pathlib.Path(sys.argv[1]).resolve()
+manifest = pathlib.Path(sys.argv[2])
+CRATES = ("tenferro-fft", "tenferro-cpu", "tenferro-tensor")
+fft_toml = pdir / "crates" / "pencil-fft" / "Cargo.toml"
+declared = tomllib.loads(fft_toml.read_text(encoding="utf-8")).get("dependencies") or {}
+present = [name for name in CRATES if name in declared]
+if not present:
+    print("t0-local")
+    raise SystemExit(0)
+if len(present) != len(CRATES):
+    sys.exit(
+        f"ERROR: {fft_toml} declares only {present} of {list(CRATES)}; a partial tenferro "
+        "c2c_nd_inplace ABI is refused instead of silently falling back"
+    )
+want_fields = {"git", "rev", "default-features", "optional"}
+sources = set()
+for name in CRATES:
+    spec = declared[name]
+    if (
+        not isinstance(spec, dict)
+        or set(spec) != want_fields
+        or spec["optional"] is not True
+        or spec["default-features"] is not False
+        or not isinstance(spec["git"], str)
+        or not isinstance(spec["rev"], str)
+        or not re.fullmatch(r"[0-9a-f]{40}", spec["rev"])
+    ):
+        sys.exit(f"ERROR: unsupported tenferro declaration in {fft_toml}: {name} = {spec!r}")
+    sources.add((spec["git"], spec["rev"]))
+if len(sources) != 1:
+    sys.exit(f"ERROR: {fft_toml} tenferro declarations disagree on source/rev: {sorted(sources)!r}")
+git, rev = sources.pop()
+original = manifest.read_text(encoding="utf-8")
+appended = "".join(
+    f'{name} = {{ git = {json.dumps(git)}, rev = "{rev}", default-features = false }}\n' for name in CRATES
+)
+manifest.write_text(original.rstrip("\n") + "\n" + appended, encoding="utf-8")
+before = tomllib.loads(original)["dependencies"]
+after = tomllib.loads(manifest.read_text(encoding="utf-8"))["dependencies"]
+if set(after) - set(before) != set(CRATES) or set(before) - set(after):
+    sys.exit(f"ERROR: staged {manifest} did not gain exactly {list(CRATES)} as direct dependencies")
+for name in CRATES:
+    if after[name] != {"git": git, "rev": rev, "default-features": False}:
+        sys.exit(f"ERROR: staged {manifest} rendered {name} = {after[name]!r}")
+print("tenferro")
+PY
+)"
 
 python3 - "$PENCIL_DIR" "$patch_file" <<'PY'
 import json, pathlib, sys, tomllib
@@ -161,10 +219,8 @@ if [[ -z "${BINDGEN_EXTRA_CLANG_ARGS:-}" ]] && command -v gcc >/dev/null 2>&1; t
 fi
 
 rustc_ver="$(rustc -V)"
-codegen_env_file="$(mktemp)"
-trap 'restore_lock; rm -f "$codegen_env_file"' EXIT
 
-python3 - "$PROJECT_DIR" "$PENCIL_DIR" "$profile" "$FEATURES" "$codegen_env_file" "$patch_file" <<'PY'
+python3 - "$ws_dir" "$PENCIL_DIR" "$profile" "$FEATURES" "$codegen_env_file" "$patch_file" <<'PY'
 import hashlib, json, os, pathlib, re, shlex, subprocess, sys, tomllib
 
 proj_dir = pathlib.Path(sys.argv[1]).resolve()
@@ -382,16 +438,17 @@ env -i "${CLEAN_ENV_ARGS[@]}" \
     PBENCH_PENCIL_REV="$rev" PBENCH_PENCIL_DIRTY="$dirty" \
     PBENCH_BUILD_PROFILE="$profile" PBENCH_RUSTC_VERSION="$rustc_ver" \
     PBENCH_CODEGEN_SHA256="$CODEGEN_SHA" \
-    cargo build --manifest-path "$PROJECT_DIR/Cargo.toml" \
+    PBENCH_MEASURED_API="$measured_api" \
+    cargo build --manifest-path "$ws_dir/Cargo.toml" \
     ${profile_flag[@]+"${profile_flag[@]}"} -p pbench \
     ${feature_flag[@]+"${feature_flag[@]}"} "${PATCH_ARGS[@]}" --bin pbench >&2
 
 # Verify that pencil-array and pencil-fft resolved to the named checkout path and that
 # provider crate versions match $PENCIL_DIR/Cargo.lock.
 env -i "${CLEAN_ENV_ARGS[@]}" CARGO_TARGET_DIR="$target" \
-    cargo metadata --manifest-path "$PROJECT_DIR/Cargo.toml" \
-    --format-version 1 "${PATCH_ARGS[@]}" > "$meta_file"
-python3 - "$PENCIL_DIR" "$meta_file" "$PROJECT_DIR/Cargo.lock" <<'PY'
+    cargo metadata --manifest-path "$ws_dir/Cargo.toml" --locked \
+    ${feature_flag[@]+"${feature_flag[@]}"} --format-version 1 "${PATCH_ARGS[@]}" > "$meta_file"
+python3 - "$PENCIL_DIR" "$meta_file" "$ws_dir/Cargo.lock" <<'PY'
 import json, pathlib, sys, tomllib
 expected = pathlib.Path(sys.argv[1]).resolve()
 meta = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
@@ -424,14 +481,22 @@ for crate in (*required_ws, "rsmpi-rt", "num-complex"):
         sys.exit(f"ERROR: required crate {crate} missing in lockfile comparison ({pencil_lock})")
     if want[crate] != got[crate]:
         sys.exit(f"ERROR: {crate} resolved to {sorted(got[crate])}, expected {sorted(want[crate])} from {pencil_lock}")
-for crate in ("rustfft", "realfft", "tenferro-fft"):
+for crate in ("rustfft", "realfft", "tenferro-fft", "tenferro-cpu", "tenferro-tensor"):
     if crate in got:
         if crate not in want:
             sys.exit(f"ERROR: provider {crate} resolved in pbench ({sorted(got[crate])}) but absent from {pencil_lock}")
         if want[crate] != got[crate]:
             sys.exit(f"ERROR: provider {crate} resolved to {sorted(got[crate])}, expected {sorted(want[crate])} from {pencil_lock}")
 
-tracked_deps = ("rsmpi-rt", "num-complex", "rustfft", "realfft", "tenferro-fft")
+tracked_deps = (
+    "rsmpi-rt",
+    "num-complex",
+    "rustfft",
+    "realfft",
+    "tenferro-fft",
+    "tenferro-cpu",
+    "tenferro-tensor",
+)
 for pkg in meta["packages"]:
     pname = pkg["name"]
     if pname in tracked_deps and pname in want:
@@ -453,10 +518,10 @@ PY
 artifact="$target/$subdir/pbench"
 [[ -x "$artifact" ]] || { echo "ERROR: $artifact was not built" >&2; exit 1; }
 artifact_info="$(env -i "${CLEAN_ENV_ARGS[@]}" "$artifact" info)"
-python3 - "$artifact_info" "$rev" "$dirty" "$profile" "$rustc_ver" "$CODEGEN_SHA" <<'PY'
+python3 - "$artifact_info" "$rev" "$dirty" "$profile" "$rustc_ver" "$CODEGEN_SHA" "$measured_api" <<'PY'
 import sys
 
-info_lines, want_rev, want_dirty, want_profile, want_rustc, want_codegen = sys.argv[1:7]
+info_lines, want_rev, want_dirty, want_profile, want_rustc, want_codegen, want_api = sys.argv[1:8]
 kv: dict[str, str] = {}
 for line in info_lines.splitlines():
     if "=" in line:
@@ -468,6 +533,7 @@ for key, want in (
     ("build.profile", want_profile),
     ("build.rustc", want_rustc),
     ("build.codegen_sha256", want_codegen),
+    ("build.measured_api", want_api),
 ):
     if kv.get(key) != want:
         sys.exit(
@@ -475,7 +541,7 @@ for key, want in (
         )
 PY
 elf_sha="$(sha256sum "$artifact" | cut -d' ' -f1)"
-lock_sha="$(sha256sum "$PROJECT_DIR/Cargo.lock" | cut -d' ' -f1)"
+lock_sha="$(sha256sum "$ws_dir/Cargo.lock" | cut -d' ' -f1)"
 
 mkdir -p "$target/builds"
 if [[ -n "$paired_t0_run" ]]; then
@@ -489,12 +555,18 @@ bin_dir="$slot_dir/bin"
 mkdir -p "$stage_dir"
 tmp_tlock="$(mktemp "$target/.Cargo.lock.resolved.tmp.XXXXXX")"
 install -m 755 "$artifact" "$stage_dir/pbench"
-cp "$PROJECT_DIR/Cargo.lock" "$tmp_tlock"
-cp "$PROJECT_DIR/Cargo.lock" "$stage_dir/Cargo.lock.resolved"
+cp "$ws_dir/Cargo.lock" "$tmp_tlock"
+cp "$ws_dir/Cargo.lock" "$stage_dir/Cargo.lock.resolved"
 chmod 644 "$tmp_tlock" "$stage_dir/Cargo.lock.resolved"
 mv -f "$tmp_tlock" "$target/Cargo.lock.resolved"
 
-cat > "$stage_dir/pbench-launch" <<EOF
+# Embed the split reporter's Python source in the archived launcher.
+split_launcher_py="$PROJECT_DIR/pbench/launcher/split_launch.py"
+[[ -f "$split_launcher_py" ]] || {
+    echo "ERROR: $split_launcher_py is missing" >&2; exit 1; }
+
+{
+cat <<EOF
 #!/usr/bin/env bash
 # Generated launcher for pencil-rs $rev (pbench_elf_sha256: $elf_sha, resolved_lock_sha256: $lock_sha).
 # Dispatches local regimes directly in-process and distributed regimes via mpiexec
@@ -522,21 +594,57 @@ if [[ "\$subcmd" == "info" ]]; then
     fi
     exit 0
 fi
+EOF
+cat <<'PBENCH_SPLIT_LAUNCH_HEAD'
 regime=""
 ranks="1"
-args=("\$@")
-for ((i=0; i<\${#args[@]}; i++)); do
-    case "\${args[i]}" in
-        --regime) regime="\${args[i+1]:-}" ;;
-        --threads) ranks="\${args[i+1]:-1}" ;;
+rows=""
+families=""
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+    case "${args[i]}" in
+        --regime) regime="${args[i+1]:-}" ;;
+        --threads) ranks="${args[i+1]:-1}" ;;
+        --rows) rows="${args[i+1]:-}" ;;
+        --family) families="${args[i+1]:-}" ;;
     esac
 done
-if [[ "\$regime" == dist* ]]; then
-    exec mpiexec --oversubscribe --bind-to none -n "\$ranks" "\$HERE/pbench" "\$@"
-else
-    exec "\$HERE/pbench" "\$@"
+if [[ "$regime" != dist* ]]; then
+    exec "$HERE/pbench" "$@"
 fi
-EOF
+# One kind of native FFT plan per process (`E0`/`E1`), so an fftw row over both the legacy
+# mixed families and the rest is two launches with one composed result. Any other run keeps
+# the single existing launch.
+split=0
+if [[ ",${rows// /}," == *,fftw,* ]]; then
+    legacy=0
+    unified=0
+    IFS=',' read -r -a family_list <<< "$families"
+    for family in "${family_list[@]}"; do
+        family="${family// /}"
+        if [[ -z "$family" ]]; then
+            continue
+        fi
+        if [[ "$family" == dist_mixed_* ]]; then
+            legacy=1
+        else
+            unified=1
+        fi
+    done
+    if (( legacy && unified )); then
+        split=1
+    fi
+fi
+if (( ! split )); then
+    exec mpiexec --oversubscribe --bind-to none -n "$ranks" "$HERE/pbench" "$@"
+fi
+python3 - --pbench "$HERE/pbench" --ranks "$ranks" -- "$@" <<'PBENCH_SPLIT_LAUNCH_PY'
+PBENCH_SPLIT_LAUNCH_HEAD
+cat "$split_launcher_py"
+cat <<'PBENCH_SPLIT_LAUNCH_TAIL'
+PBENCH_SPLIT_LAUNCH_PY
+PBENCH_SPLIT_LAUNCH_TAIL
+} > "$stage_dir/pbench-launch"
 chmod 755 "$stage_dir/pbench-launch"
 mv -T "$stage_dir" "$bin_dir"
 

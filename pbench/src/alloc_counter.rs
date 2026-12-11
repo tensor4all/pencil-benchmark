@@ -151,6 +151,96 @@ pub fn reset_window() -> AllocSnapshot {
     GLOBAL_STATE.reset_window()
 }
 
+/// Peaks on either side of `CpuEngine::serial()` relative to the window start.
+/// Retained bytes are the live-byte increase during the constructor alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuEnginePeak {
+    pub constructor_peak_bytes: usize,
+    pub constructor_retained_bytes: usize,
+    pub after_constructor_peak_bytes: usize,
+    pub before_plan_ready_peak_bytes: usize,
+    pub fftw_install_retained_bytes: usize,
+}
+
+/// One gate window's peak accounting, split at the empty `CpuEngine` its plan is handed.
+///
+/// A window that builds no engine keeps raw peak live bytes exactly as before the split.
+pub struct PeakWindow {
+    base_live_bytes: usize,
+    engine: Option<CpuEnginePeak>,
+}
+
+impl PeakWindow {
+    /// Opens a window and restarts the high-water mark at the current live bytes.
+    pub fn start() -> Self {
+        let base = reset_window();
+        Self {
+            base_live_bytes: base.live_bytes,
+            engine: None,
+        }
+    }
+
+    /// Captures the empty engine before the plan allocates shapes or buffers.
+    #[cfg(measured_tenferro)]
+    fn capture_engine(&mut self) -> tenferro_cpu::CpuEngine {
+        let before = snapshot();
+        let engine = tenferro_cpu::CpuEngine::serial();
+        let now = snapshot();
+        self.engine = Some(CpuEnginePeak {
+            constructor_peak_bytes: now.peak_live_bytes.saturating_sub(self.base_live_bytes),
+            constructor_retained_bytes: now.live_bytes.saturating_sub(before.live_bytes),
+            after_constructor_peak_bytes: 0,
+            before_plan_ready_peak_bytes: 0,
+            fftw_install_retained_bytes: 0,
+        });
+        reset_window();
+        engine
+    }
+
+    #[cfg(measured_tenferro)]
+    pub fn record_fftw_install(&mut self, before: AllocSnapshot) {
+        let engine = self.engine.as_mut().expect("FFTW needs a measured engine");
+        engine.fftw_install_retained_bytes = snapshot()
+            .live_bytes
+            .checked_sub(before.live_bytes)
+            .expect("FFTW install released preexisting allocations");
+    }
+
+    #[cfg(measured_tenferro)]
+    pub fn record_plan_ready(&mut self) {
+        let engine = self.engine.as_mut().expect("plan needs a measured engine");
+        engine.before_plan_ready_peak_bytes = snapshot()
+            .peak_live_bytes
+            .saturating_sub(self.base_live_bytes);
+    }
+
+    /// Closes the window: raw peak live bytes keep their pre-split meaning, and the engine
+    /// split is `None` unless this window constructed one.
+    pub fn finish(&self, at: AllocSnapshot) -> (usize, Option<CpuEnginePeak>) {
+        let after = at.peak_live_bytes.saturating_sub(self.base_live_bytes);
+        match self.engine {
+            Some(engine) => {
+                let engine = CpuEnginePeak {
+                    after_constructor_peak_bytes: after,
+                    ..engine
+                };
+                (engine.constructor_peak_bytes.max(after), Some(engine))
+            }
+            None => (after, None),
+        }
+    }
+}
+
+/// Wraps `CpuEngine::serial()` alone: the engine a unified plan is handed allocates a fixed
+/// footprint, and every byte the plan, the provider, or the run adds on top stays counted.
+#[cfg(measured_tenferro)]
+pub fn capture_empty_cpu_engine(window: Option<&mut PeakWindow>) -> tenferro_cpu::CpuEngine {
+    match window {
+        Some(window) => window.capture_engine(),
+        None => tenferro_cpu::CpuEngine::serial(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
