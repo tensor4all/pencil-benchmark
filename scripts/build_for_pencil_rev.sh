@@ -78,7 +78,7 @@ cp "$PENCIL_DIR/Cargo.lock" "$ws_dir/Cargo.lock"
 # Candidate arm only: take the three tenferro crates as direct dependencies of the staged pbench
 # manifest, at the source and revision the measured checkout itself declares.
 measured_api="$(python3 - "$PENCIL_DIR" "$ws_dir/pbench/Cargo.toml" <<'PY'
-import pathlib, re, sys, tomllib
+import json, pathlib, re, sys, tomllib
 
 pdir = pathlib.Path(sys.argv[1]).resolve()
 manifest = pathlib.Path(sys.argv[2])
@@ -114,7 +114,7 @@ if len(sources) != 1:
 git, rev = sources.pop()
 original = manifest.read_text(encoding="utf-8")
 appended = "".join(
-    f'{name} = {{ git = "{git}", rev = "{rev}", default-features = false }}\n' for name in CRATES
+    f'{name} = {{ git = {json.dumps(git)}, rev = "{rev}", default-features = false }}\n' for name in CRATES
 )
 manifest.write_text(original.rstrip("\n") + "\n" + appended, encoding="utf-8")
 before = tomllib.loads(original)["dependencies"]
@@ -447,8 +447,8 @@ env -i "${CLEAN_ENV_ARGS[@]}" \
 # Verify that pencil-array and pencil-fft resolved to the named checkout path and that
 # provider crate versions match $PENCIL_DIR/Cargo.lock.
 env -i "${CLEAN_ENV_ARGS[@]}" CARGO_TARGET_DIR="$target" \
-    cargo metadata --manifest-path "$ws_dir/Cargo.toml" \
-    --format-version 1 "${PATCH_ARGS[@]}" > "$meta_file"
+    cargo metadata --manifest-path "$ws_dir/Cargo.toml" --locked \
+    ${feature_flag[@]+"${feature_flag[@]}"} --format-version 1 "${PATCH_ARGS[@]}" > "$meta_file"
 python3 - "$PENCIL_DIR" "$meta_file" "$ws_dir/Cargo.lock" <<'PY'
 import json, pathlib, sys, tomllib
 expected = pathlib.Path(sys.argv[1]).resolve()

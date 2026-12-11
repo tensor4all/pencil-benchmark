@@ -43,7 +43,7 @@ where
 
     if use_fftw && (family == "c2c_nd_inplace" || family == "local_transpose") {
         let reason = if family == "c2c_nd_inplace" {
-            "LocalC2cNdPlan has no fftw constructor at T0"
+            "c2c_nd_inplace is measured on the CPU row only"
         } else {
             "array transpose is backend-independent"
         };

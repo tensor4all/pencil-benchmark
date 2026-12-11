@@ -21,7 +21,7 @@ Before acting, read the shared `tensor4all` agent rules starting from `https://g
 - Never weaken `benchmarks/scripts/pinned.sh`, `PINNED_MAX_BUSY`, or `benchmarks/t0-gates.yaml` to admit a run from a busy shared host. When `pinned.sh` exits with code `75`, stop and wait for an idle window or record on a dedicated quiet host.
 - Never run timing measurements on GitHub-hosted CI runners. Hosted CI validates declarations, gate unit tests, Rust lints, MSRV `1.96.0` compilation, and untimed `pbench-launch verify` correctness across local and `1`, `4`, and `6` MPI ranks.
 - Never cherry-pick cells when `scripts/check_t0_gates.py` exits with code `2`. Rerun the full suite on a quiet host before drawing a performance conclusion.
-- Keep `Cargo.lock` committed and pass `--locked` on workspace lint and unit-test commands. `scripts/build_for_pencil_rev.sh` backs up and restores `Cargo.lock` around path-patched builds and saves the resolved lockfile alongside the measured binary.
+- Keep `Cargo.lock` committed and pass `--locked` on workspace lint and unit-test commands. `scripts/build_for_pencil_rev.sh` resolves against the measured checkout's lockfile in a temporary workspace. It archives the resolved lockfile with the measured binary without editing the committed lockfile.
 
 ## Local verification commands
 
