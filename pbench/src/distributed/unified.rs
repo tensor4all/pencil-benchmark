@@ -4,7 +4,8 @@
 //! `run_distributed_cell` is the only caller. Every arm here keeps the legacy cell key,
 //! seeding, oracles and measurement harness, so `T0` and the candidate differ in the FFT
 //! provider alone. A cell that this module does not claim, and every `fftw` row, stays on
-//! the legacy dispatch.
+//! the legacy dispatch, except the real-to-real families: their `fftw` row declares the
+//! suite's documented `E2` blind spot instead of reporting a fallback number.
 
 use std::sync::Arc;
 
@@ -13,17 +14,18 @@ use mpi::topology::{Communicator, SimpleCommunicator};
 use num_complex::Complex;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use pencil_fft::{
-    C2cPlan, C2rPlan, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftInPlaceArray,
-    MpiFftPlan, MpiFftRunOptions, MpiFftWorkspace, R2cPlan, TransposeMethod,
+    C2cPlan, C2rPlan, DhtPlan, DhtnOptions, DistributedLayout, FftNorm, FftReal, FftnOptions,
+    MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions, MpiFftWorkspace, R2cPlan, R2rKind, R2rPlan,
+    R2rnOptions, TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
 use super::{
-    AxisKernel, DistCellSpec, assert_dist_mode_001_complex, check_analytic_3d_c2r_real,
-    check_analytic_3d_hermitian_spec, check_dist_complex_fn, check_dist_real_fn,
-    compute_expected_mode_001_complex, compute_expected_mode_001_real, dist_measure_inplace,
-    dist_measure_oop, sample_rank_complex, sample_rank_real, seed_analytic_3d_hermitian,
-    seed_complex_slice, seed_real_slice,
+    AxisKernel, DistCellSpec, assert_dist_mode_001_complex, assert_dist_mode_001_real,
+    check_analytic_3d_c2r_real, check_analytic_3d_hermitian_spec, check_dist_complex_fn,
+    check_dist_real_fn, compute_expected_mode_001_complex, compute_expected_mode_001_real,
+    dist_measure_inplace, dist_measure_oop, sample_rank_complex, sample_rank_real,
+    seed_analytic_3d_hermitian, seed_complex_slice, seed_real_slice,
 };
 use crate::{BenchScalar, CellOutcome, Mode};
 
@@ -137,12 +139,26 @@ where
     R: BenchScalar + FftReal + Equivalence + TensorScalar,
     Complex<R>: Equivalence + TensorScalar,
 {
+    let real_same = RealSame::cell(spec.family);
+    if real_same.is_some() && spec.row == "fftw" {
+        // No unified FFTW real-to-real kernel exists yet (`E2`). A legacy FFTW number, or a
+        // CPU number under this row, would claim a kernel that did not run.
+        return Ok(Some(CellOutcome::Skipped(FFTW_REAL_SAME_SKIP.to_string())));
+    }
     if spec.row != "rustfft" {
         return Ok(None);
     }
     let dims = spec.shape.dims3()?;
     let extra = super::cell_extra(spec)?;
     let method = super::cell_method(spec.family);
+    if let Some((kind, in_place)) = real_same {
+        let outcome = if in_place {
+            real_same_inplace::<R>(kind, world, topology, dims, extra, method, spec.mode)?
+        } else {
+            real_same_oop::<R>(kind, world, topology, dims, extra, method, spec.mode)?
+        };
+        return Ok(Some(outcome));
+    }
     let outcome = match spec.family {
         "dist_c2c_a2a" | "dist_c2c_p2p" | "dist_c2c_rank9_a2a" | "dist_c2c_rank9_p2p" => {
             c2c_oop::<R>(world, topology, dims, extra, method, spec.mode)?
@@ -523,5 +539,321 @@ where
                 .map_err(|e| e.to_string())
         },
         |w, s| check_analytic_3d_hermitian_spec(w, "dist_c2r_roundtrip", &s.spec_dst, dims, vol),
+    )
+}
+
+/// The suite's declared `fftw` + R2R/DHT blind spot, recorded as the skip note.
+const FFTW_REAL_SAME_SKIP: &str = "unified-engine fftw R2R/DHT lands in E2";
+
+/// The real-to-real cells this module claims on [`MpiFftPlan`].
+#[derive(Clone, Copy)]
+enum RealSame {
+    Dct2,
+    Dht,
+}
+
+impl RealSame {
+    /// The claimed kind and whether the cell runs in place.
+    fn cell(family: &str) -> Option<(Self, bool)> {
+        match family {
+            "dist_r2r_dct2_a2a" | "dist_r2r_dct2_p2p" => Some((Self::Dct2, false)),
+            "dist_r2r_inplace_a2a" | "dist_r2r_inplace_p2p" => Some((Self::Dct2, true)),
+            "dist_dht_a2a" | "dist_dht_p2p" => Some((Self::Dht, false)),
+            "dist_dht_inplace_a2a" | "dist_dht_inplace_p2p" => Some((Self::Dht, true)),
+            _ => None,
+        }
+    }
+
+    /// The diagnostic label the legacy cell reports.
+    fn label(self, in_place: bool) -> &'static str {
+        match (self, in_place) {
+            (Self::Dct2, false) => "dist_r2r_oop",
+            (Self::Dct2, true) => "dist_r2r_inplace",
+            (Self::Dht, false) => "dist_dht_oop",
+            (Self::Dht, true) => "dist_dht_inplace",
+        }
+    }
+
+    /// The forward oracle's per-axis kernel, as in `pbench/src/distributed.rs`.
+    fn kernel(self) -> AxisKernel {
+        match self {
+            Self::Dct2 => AxisKernel::DctII,
+            Self::Dht => AxisKernel::Dht,
+        }
+    }
+
+    /// The tolerance scale the legacy cell reports.
+    fn tolerance_scale(self, dims: [usize; 3]) -> usize {
+        let vol = dims[0] * dims[1] * dims[2];
+        match self {
+            Self::Dct2 => vol * 8,
+            Self::Dht => vol,
+        }
+    }
+
+    /// Reciprocal of the logical DFT length product that the legacy paired inverse divides
+    /// out: `2n` per axis for DCT-II, `n` per axis for DHT. `R2rnOptions` keeps
+    /// `R2rNorm::None`, so both directions stay unscaled and the inverse step carries it.
+    fn inverse_scale(self, dims: [usize; 3]) -> f64 {
+        let dft = match self {
+            Self::Dct2 => 2,
+            Self::Dht => 1,
+        };
+        1.0 / ((dft * dims[0]) * (dft * dims[1]) * (dft * dims[2])) as f64
+    }
+}
+
+/// Applies one normalization pass to the inverse output, which is where the legacy plan
+/// divides too. This stays in the measured pair, so it is never subtracted from the timing.
+fn scale_real<R: BenchScalar>(values: &mut [R], scale: f64) {
+    for value in values {
+        *value = R::from_f64(R::to_f64(*value) * scale);
+    }
+}
+
+fn real_same_plan<R>(
+    kind: RealSame,
+    topology: &Arc<MpiTopology<2>>,
+    dims: [usize; 3],
+    extra: ExtraShape,
+    method: TransposeMethod,
+) -> Result<MpiFftPlan<R, R, 3, 2>, String>
+where
+    R: FftReal + Equivalence,
+{
+    let input = Pencil::new_default(Arc::clone(topology), dims).map_err(|e| e.to_string())?;
+    let plan = match kind {
+        // The default options are DCT-II over all axes with `R2rNorm::None`.
+        RealSame::Dct2 => MpiFftPlan::r2rn(input, extra, &R2rnOptions::default(), layout(method)),
+        RealSame::Dht => MpiFftPlan::dhtn(input, extra, &DhtnOptions::default(), layout(method)),
+    };
+    plan.map_err(|e| e.to_string())
+}
+
+/// Requires the unified endpoints to match the legacy ones, outside every allocation window.
+fn assert_same_real_same_route<R>(
+    kind: RealSame,
+    label: &str,
+    topology: &Arc<MpiTopology<2>>,
+    dims: [usize; 3],
+    extra: &ExtraShape,
+    method: TransposeMethod,
+    unified: &MpiFftPlan<R, R, 3, 2>,
+) -> Result<(), String>
+where
+    R: FftReal + Equivalence,
+{
+    let (input, output) = match kind {
+        RealSame::Dct2 => {
+            let legacy = R2rPlan::<R, 3, 2>::from_shape_with_method(
+                Arc::clone(topology),
+                dims,
+                extra.clone(),
+                [Some(R2rKind::DctII); 3],
+                method,
+            )
+            .map_err(|e| e.to_string())?;
+            (
+                Arc::clone(legacy.input_pencil()),
+                Arc::clone(legacy.output_pencil()),
+            )
+        }
+        RealSame::Dht => {
+            let legacy = DhtPlan::<R, 3, 2>::from_shape_with_method(
+                Arc::clone(topology),
+                dims,
+                extra.clone(),
+                method,
+            )
+            .map_err(|e| e.to_string())?;
+            (
+                Arc::clone(legacy.input_pencil()),
+                Arc::clone(legacy.output_pencil()),
+            )
+        }
+    };
+    assert_same_route(
+        label,
+        (unified.input_pencil(), unified.output_pencil(), extra),
+        (&input, &output, extra),
+    )
+}
+
+fn real_same_oop<R>(
+    kind: RealSame,
+    world: &SimpleCommunicator,
+    topology: &Arc<MpiTopology<2>>,
+    dims: [usize; 3],
+    extra: ExtraShape,
+    method: TransposeMethod,
+    mode: Mode,
+) -> Result<CellOutcome, String>
+where
+    R: BenchScalar + FftReal + Equivalence,
+{
+    let rank = world.rank() as usize;
+    let label = kind.label(false);
+    let vol = kind.tolerance_scale(dims);
+    let scale = kind.inverse_scale(dims);
+    {
+        // Route calibration sits outside every allocation and timing window.
+        let unified = real_same_plan::<R>(kind, topology, dims, extra.clone(), method)?;
+        assert_same_real_same_route(kind, label, topology, dims, &extra, method, &unified)?;
+    }
+
+    struct State<R: FftReal> {
+        plan: MpiFftPlan<R, R, 3, 2>,
+        src: PencilArray<R, 3, 2>,
+        mid: PencilArray<R, 3, 2>,
+        dst: PencilArray<R, 3, 2>,
+        ws: MpiFftWorkspace<R, 3, 2>,
+        scale: f64,
+    }
+    let build = |seed_mid: bool| -> Result<State<R>, String> {
+        let plan = real_same_plan::<R>(kind, topology, dims, extra.clone(), method)?;
+        let mut src =
+            PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_r())
+                .map_err(|e| e.to_string())?;
+        let mut mid =
+            PencilArray::from_elem(Arc::clone(plan.output_pencil()), extra.clone(), R::zero_r())
+                .map_err(|e| e.to_string())?;
+        if seed_mid {
+            seed_real_slice(rank, mid.as_mut_slice());
+        } else {
+            seed_real_slice(rank, src.as_mut_slice());
+        }
+        let dst =
+            PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_r())
+                .map_err(|e| e.to_string())?;
+        let ws = plan.allocate_workspace().map_err(|e| e.to_string())?;
+        Ok(State {
+            plan,
+            src,
+            mid,
+            dst,
+            ws,
+            scale,
+        })
+    };
+
+    let run = MpiFftRunOptions::default();
+    dist_measure_oop(
+        (world, mode),
+        build,
+        |w, s| {
+            let (re, _) =
+                compute_expected_mode_001_real(w, s.src.view(), dims, [kind.kernel(); 3])?;
+            Ok(re)
+        },
+        |s| {
+            s.plan
+                .forward_into(&s.src, &mut s.mid, &mut s.ws, &run)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+        |w, s, want| assert_dist_mode_001_real(w, label, s.mid.view(), dims, want, vol),
+        |s| {
+            s.plan
+                .inverse_into(&s.mid, &mut s.dst, &mut s.ws, &run)
+                .map_err(|e| e.to_string())?;
+            scale_real(s.dst.as_mut_slice(), s.scale);
+            Ok(())
+        },
+        |w, s| {
+            let n = s.dst.len();
+            check_dist_real_fn(
+                w,
+                label,
+                s.dst.as_slice(),
+                n,
+                |i| sample_rank_real(rank, i),
+                vol,
+            )
+        },
+    )
+}
+
+fn real_same_inplace<R>(
+    kind: RealSame,
+    world: &SimpleCommunicator,
+    topology: &Arc<MpiTopology<2>>,
+    dims: [usize; 3],
+    extra: ExtraShape,
+    method: TransposeMethod,
+    mode: Mode,
+) -> Result<CellOutcome, String>
+where
+    R: BenchScalar + FftReal + Equivalence,
+{
+    let rank = world.rank() as usize;
+    let label = kind.label(true);
+    let vol = kind.tolerance_scale(dims);
+    let scale = kind.inverse_scale(dims);
+    {
+        let unified = real_same_plan::<R>(kind, topology, dims, extra.clone(), method)?;
+        assert_same_real_same_route(kind, label, topology, dims, &extra, method, &unified)?;
+    }
+
+    struct State<R: FftReal> {
+        plan: MpiFftPlan<R, R, 3, 2>,
+        arr: MpiFftInPlaceArray<R, 3, 2>,
+        ws: MpiFftWorkspace<R, 3, 2>,
+        scale: f64,
+    }
+    let run = MpiFftRunOptions::default();
+    dist_measure_inplace(
+        (world, mode),
+        || {
+            let plan = real_same_plan::<R>(kind, topology, dims, extra.clone(), method)?;
+            let mut arr = plan.allocate_in_place().map_err(|e| e.to_string())?;
+            {
+                let mut v = arr.view_mut().map_err(|e| e.to_string())?;
+                seed_real_slice(rank, v.as_mut_slice());
+            }
+            let ws = plan
+                .allocate_in_place_workspace()
+                .map_err(|e| e.to_string())?;
+            Ok(State {
+                plan,
+                arr,
+                ws,
+                scale,
+            })
+        },
+        |w, s| {
+            let view = s.arr.view().map_err(|e| e.to_string())?;
+            let (re, _) = compute_expected_mode_001_real(w, view, dims, [kind.kernel(); 3])?;
+            Ok(re)
+        },
+        |s| {
+            s.plan
+                .forward_in_place(&mut s.arr, &mut s.ws, &run)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+        |w, s, want| {
+            let view = s.arr.view().map_err(|e| e.to_string())?;
+            assert_dist_mode_001_real(w, label, view, dims, want, vol)
+        },
+        |s| {
+            s.plan
+                .inverse_in_place(&mut s.arr, &mut s.ws, &run)
+                .map_err(|e| e.to_string())?;
+            let mut view = s.arr.view_mut().map_err(|e| e.to_string())?;
+            scale_real(view.as_mut_slice(), s.scale);
+            Ok(())
+        },
+        |w, s| {
+            let view = s.arr.view().map_err(|e| e.to_string())?;
+            let n = view.as_slice().len();
+            check_dist_real_fn(
+                w,
+                label,
+                view.as_slice(),
+                n,
+                |i| sample_rank_real(rank, i),
+                vol,
+            )
+        },
     )
 }
