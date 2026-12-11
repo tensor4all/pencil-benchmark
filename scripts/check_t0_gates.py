@@ -2809,7 +2809,18 @@ E0_FFT_BUILD_FIELDS = (
 
 def gate_memory_fingerprint(metrics: dict) -> str:
     stable = {k: v for k, v in metrics.items() if k not in ("plan_ms", "first_exec_ms")}
-    return hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    encoded = json.dumps(stable, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def harness_measurement_fingerprint(repo: pathlib.Path, revision: str) -> str:
+    result = _run_subprocess_checked(
+        ["git", "-C", str(repo), "ls-tree", "-rz", revision, "--", *MEASUREMENT_HARNESS_PATHS],
+        capture_output=True, check=False,
+    )
+    if result.returncode != 0 or not result.stdout:
+        raise ValueError(f"cannot fingerprint measurement sources at {revision}")
+    return hashlib.sha256(result.stdout).hexdigest()
 
 
 def calibrated_fft_peak_bytes(key: str, windows: list[list[dict[str, int]]], raw: object, base_peak: int) -> int:
@@ -2835,7 +2846,7 @@ def e0_fft_calibrated_peaks(
     policy: dict | None, repo: pathlib.Path, ref: str | None,
     baseline: dict, candidate: dict, gmeta: dict, base_gates: dict, cand_gates: dict,
 ) -> dict[str, int]:
-    """Use trusted, exact-revision accounting only for the E0 distributed pair."""
+    """Compare E0 from the policy ref in CI, or from the checkout for local checks."""
     if (policy is None or candidate["suite_id"] != "pencil-distributed"
             or candidate["library"]["commit"] != policy["candidate_commit"]):
         return {}
@@ -2863,12 +2874,11 @@ def e0_fft_calibrated_peaks(
     }
     if not isinstance(data, dict) or data.get("identity") != identity:
         raise ValueError("E0 FFT memory calibration was recorded for a different pair or environment")
-    calibration_commit = data.get("harness_commit")
-    if not is_hex_digest(calibration_commit, 40):
-        raise ValueError("invalid E0 FFT memory calibration harness_commit")
-    match, why = harness_measurement_sources_match(repo, calibration_commit, candidate["harness"]["commit"])
-    if not match:
-        raise ValueError(f"E0 FFT memory calibration: {why}")
+    # Compare sources rather than requiring the calibration's original commit to
+    # stay reachable after a squash merge.
+    actual_harness = harness_measurement_fingerprint(repo, candidate["harness"]["commit"])
+    if data.get("harness_measurement_sha256") != actual_harness:
+        raise ValueError("E0 FFT calibration has different measurement sources")
     cells = data.get("cells")
     expected = {k for k in cand_gates if k.split("/")[1] in CPU_ENGINE_PEAK_FAMILIES}
     if not isinstance(cells, dict) or not expected or cells.keys() != expected or not expected <= base_gates.keys():

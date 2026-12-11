@@ -74,6 +74,7 @@ def setup_mini_repo(root: pathlib.Path) -> pathlib.Path:
     # The real active_t0_baselines points at runs this mini repo does not have; tests pin their own.
     gates_cfg = yaml.safe_load(GATES_YAML.read_text(encoding="utf-8"))
     gates_cfg["active_t0_baselines"] = {}
+    gates_cfg["thresholds"].pop("e0_fft_memory_calibration", None)
     (root / "benchmarks" / "t0-gates.yaml").write_text(yaml.safe_dump(gates_cfg), encoding="utf-8")
     shutil.copyfile(
         REPO_ROOT / "scripts" / "check_t0_gates.py", root / "scripts" / "check_t0_gates.py"
@@ -3313,11 +3314,10 @@ class CheckT0GatesContractTests(unittest.TestCase):
         key = "dist-len1/dist_c2r_p2p/f32//1/24/24/1/fftw/1"
         baseline = {"library": {"commit": T0_SHA}}
         head = "b" * 40
-        harness = "c" * 40
         candidate = {
             "library": {"commit": head}, "suite_id": "pencil-distributed",
             "target_profile": "example", "host": {"hostname": "example"},
-            "harness": {"commit": harness}, "suite_sha256": "d" * 64,
+            "suite_sha256": "d" * 64,
         }
         build = {name: name for name in CHECKER.E0_FFT_BUILD_FIELDS}
         old = {"max_rank_peak_live_bytes": 100}
@@ -3336,16 +3336,24 @@ class CheckT0GatesContractTests(unittest.TestCase):
                 "t0_commit": T0_SHA, "candidate_commit": head, "target_profile": "example",
                 "hostname": "example", "suite_sha256": "d" * 64, "build": build,
             },
-            "harness_commit": harness,
             "cells": {key: {
                 "t0": CHECKER.gate_memory_fingerprint(old),
                 "candidate": CHECKER.gate_memory_fingerprint(new), "windows": owners,
             }},
         }
-        raw = json.dumps(data).encode()
-        policy = {"candidate_commit": head, "sha256": hashlib.sha256(raw).hexdigest()}
         with tempfile.TemporaryDirectory() as tmp:
             repo = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            cargo = repo / "Cargo.toml"
+            cargo.write_text("[workspace]\n", encoding="utf-8")
+            commit = ["git", "-c", "user.email=test@example.invalid", "-c", "user.name=Test", "commit", "-qm"]
+            subprocess.run(["git", "add", "Cargo.toml"], cwd=repo, check=True)
+            subprocess.run([*commit, "measurement sources"], cwd=repo, check=True)
+            harness = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            data["harness_measurement_sha256"] = CHECKER.harness_measurement_fingerprint(repo, harness)
+            candidate["harness"] = {"commit": harness}
+            raw = json.dumps(data).encode()
+            policy = {"candidate_commit": head, "sha256": hashlib.sha256(raw).hexdigest()}
             file = repo / CHECKER.E0_FFT_CALIBRATION_PATH
             file.parent.mkdir()
             file.write_bytes(raw)
@@ -3359,14 +3367,21 @@ class CheckT0GatesContractTests(unittest.TestCase):
             cfg = yaml.safe_load(GATES_YAML.read_text(encoding="utf-8"))
             cfg["thresholds"]["e0_fft_memory_calibration"] = policy
             CHECKER.validate_gates_config(cfg, file)
-            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
             subprocess.run(["git", "add", str(file)], cwd=repo, check=True)
-            subprocess.run(
-                ["git", "-c", "user.email=test@example.invalid", "-c", "user.name=Test",
-                 "commit", "-qm", "predeclare measurement calibration"], cwd=repo, check=True,
-            )
+            subprocess.run([*commit, "predeclare measurement calibration"], cwd=repo, check=True)
             file.write_bytes(b"{}")
+            with_calibration = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            candidate["harness"]["commit"] = with_calibration
             self.assertEqual(evaluate("main"), {key: 100})
+            cargo.write_text("[workspace]\nmembers = []\n", encoding="utf-8")
+            subprocess.run(["git", "add", "Cargo.toml"], cwd=repo, check=True)
+            subprocess.run([*commit, "change measurement sources"], cwd=repo, check=True)
+            candidate["harness"]["commit"] = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=repo, text=True,
+            ).strip()
+            with self.assertRaisesRegex(ValueError, "different measurement sources"):
+                evaluate("main")
+            candidate["harness"]["commit"] = with_calibration
             with self.assertRaisesRegex(ValueError, "calibration digest mismatch"):
                 evaluate()
             candidate["library"]["commit"] = "e" * 40
@@ -3376,7 +3391,6 @@ class CheckT0GatesContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fields differ from the E0 FFT calibration"):
                 evaluate("main")
 
-        # The retained allowance cannot hide a preparation peak or move between windows.
         late = dict(rank, after_constructor_peak_bytes=146, before_plan_ready_peak_bytes=124)
         self.assertEqual(CHECKER.calibrated_fft_peak_bytes(key, [[rank], [late]], owners, 100), 114)
         self.assertEqual(CHECKER.calibrated_fft_peak_bytes(key, [[rank], [rank]], [owners[0], [[6, 10, 4]]], 100), 116)
