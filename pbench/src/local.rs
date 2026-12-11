@@ -894,7 +894,7 @@ where
     type State = TenferroNdState<R>;
 
     fn nd_build(shape: [usize; 4], total: usize) -> Result<Self::State, String> {
-        Ok(TenferroNdState {
+        let mut state = TenferroNdState {
             engine: tenferro_cpu::CpuEngine::serial(),
             fft: tenferro_fft::FftExecutor::default(),
             // `Backward` is the declared `LocalC2cNdPlan` normalization: unnormalized
@@ -909,8 +909,17 @@ where
                 (shape[0] * shape[1]) as isize,
                 (shape[0] * shape[1] * shape[2]) as isize,
             ],
-            buf: (0..total).map(R::sample_complex).collect(),
-        })
+            buf: vec![R::zero_c(); total],
+        };
+        // The executor allocates its per-shape plan and scratch on the first call of each
+        // direction, so warm both directions once on this same buffer here: the setup lands
+        // in the plan window and its peak, and every measured call is steady state.
+        state.run(true)?;
+        state.run(false)?;
+        for (i, slot) in state.buf.iter_mut().enumerate() {
+            *slot = R::sample_complex(i);
+        }
+        Ok(state)
     }
 
     fn nd_buf(state: &Self::State) -> &[Complex<R>] {
