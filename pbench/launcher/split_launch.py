@@ -149,7 +149,8 @@ def read_csv_parts(path):
     return header, keyed
 
 
-def compose_csv(parts, order, final_path):
+def compose_csv(parts, order):
+    """The composed CSV text. Publishes nothing, so a rejection leaves no result behind."""
     headers = {header for header, _ in parts}
     if len(headers) != 1:
         raise SystemExit("ERROR: the child CSVs disagree on their header")
@@ -163,10 +164,11 @@ def compose_csv(parts, order, final_path):
         )
     keyed.sort(key=lambda row: order[row[0]])
     body = "".join(line + "\n" for _, line in keyed)
-    write_atomically(final_path, headers.pop() + "\n" + body)
+    return headers.pop() + "\n" + body
 
 
-def compose_affinity(left, right, final_path):
+def compose_affinity(left, right):
+    """The shared affinity sidecar text, or a refusal when the children disagree."""
     with open(left, encoding="utf-8") as handle:
         first = handle.read()
     with open(right, encoding="utf-8") as handle:
@@ -177,7 +179,7 @@ def compose_affinity(left, right, final_path):
                 first, second
             )
         )
-    write_atomically(final_path, first)
+    return first
 
 
 def compose_gates(paths, order, final_path):
@@ -273,10 +275,15 @@ def main():
             if subcmd == "gates":
                 compose_gates(paths, order, final_out)
             else:
-                compose_csv([read_csv_parts(path) for path in paths], order, final_out)
-                compose_affinity(
-                    paths[0] + ".affinity", paths[1] + ".affinity", final_out + ".affinity"
+                # ponytail: compose and validate both outputs in memory first, then
+                # publish the affinity sidecar and the CSV last, so a rejected run
+                # never overwrites the caller's previous final CSV.
+                text = compose_csv([read_csv_parts(path) for path in paths], order)
+                affinity = compose_affinity(
+                    paths[0] + ".affinity", paths[1] + ".affinity"
                 )
+                write_atomically(final_out + ".affinity", affinity)
+                write_atomically(final_out, text)
                 for path in paths:
                     os.remove(path)
                     os.remove(path + ".affinity")

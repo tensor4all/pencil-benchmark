@@ -88,20 +88,22 @@ class CompositionTest(unittest.TestCase):
                 self.write("legacy.csv", HEADER + row("dist_mixed_c2c_r2r_a2a", "fftw"))
             ),
         ]
-        final = str(self.directory / "out.csv")
-        self.reporter.compose_csv(parts, order, final)
+        text = self.reporter.compose_csv(parts, order)
         self.assertEqual(
-            pathlib.Path(final).read_text(),
+            text,
             HEADER
             + row("dist_c2c_a2a", "fftw")
             + row("dist_c2c_a2a", "rustfft")
             + row("dist_mixed_c2c_r2r_a2a", "fftw"),
         )
+        self.assertEqual(
+            sorted(p.name for p in self.directory.iterdir()), ["legacy.csv", "native.csv"]
+        )
 
     def test_csv_rejects_a_family_outside_family_list(self):
         parts = [self.reporter.read_csv_parts(self.write("a.csv", HEADER + row("dist_other", "fftw")))]
         with self.assertRaises(SystemExit):
-            self.reporter.compose_csv(parts, {"dist_c2c_a2a": 0}, str(self.directory / "out.csv"))
+            self.reporter.compose_csv(parts, {"dist_c2c_a2a": 0})
 
     def test_csv_rejects_a_header_mismatch(self):
         parts = [
@@ -109,19 +111,22 @@ class CompositionTest(unittest.TestCase):
             self.reporter.read_csv_parts(self.write("b.csv", "regime,family\n")),
         ]
         with self.assertRaises(SystemExit):
-            self.reporter.compose_csv(parts, {"dist_c2c_a2a": 0}, str(self.directory / "out.csv"))
+            self.reporter.compose_csv(parts, {"dist_c2c_a2a": 0})
 
     def test_affinity_sidecars_must_agree(self):
         left = self.write("left.affinity", "observed_cpus: 0-15\nplacement: declared\n")
         right = self.write("right.affinity", "observed_cpus: 0-15\nplacement: declared\n")
-        final = str(self.directory / "out.csv.affinity")
-        self.reporter.compose_affinity(left, right, final)
         self.assertEqual(
-            pathlib.Path(final).read_text(), "observed_cpus: 0-15\nplacement: declared\n"
+            self.reporter.compose_affinity(left, right),
+            "observed_cpus: 0-15\nplacement: declared\n",
+        )
+        self.assertEqual(
+            sorted(p.name for p in self.directory.iterdir()),
+            ["left.affinity", "right.affinity"],
         )
         other = self.write("other.affinity", "observed_cpus: 0-3\nplacement: declared\n")
         with self.assertRaises(SystemExit):
-            self.reporter.compose_affinity(left, other, final)
+            self.reporter.compose_affinity(left, other)
 
     def test_gates_merges_cells_in_caller_order(self):
         import json
@@ -164,6 +169,89 @@ class CompositionTest(unittest.TestCase):
             self.reporter.compose_gates(
                 [left, right], {"dist_c2c_a2a": 0}, str(self.directory / "gates.json")
             )
+
+
+class PublicationTest(unittest.TestCase):
+    """A rejected run must not publish a nominal merged CSV."""
+
+    def setUp(self):
+        import tempfile
+
+        self.reporter = load_reporter()
+        self.directory = pathlib.Path(
+            self.enterContext(tempfile.TemporaryDirectory())
+        )
+        self.final = self.directory / "out.csv"
+        self.argv = [
+            "verify", "--regime", "dist-3d", "--dtype", "f64",
+            "--family", "dist_c2c_a2a,dist_mixed_c2c_r2r_a2a",
+            "--rows", "fftw", "--csv", str(self.final),
+        ]
+        self.sentinel = (
+            "verified 1 distributed cell(s) across 2 MPI rank(s): "
+            "all comparisons within tolerance\n"
+        )
+
+    def fake_children(self, affinity):
+        """Each child writes the private CSV and affinity sidecar it was given."""
+        import subprocess
+
+        def run_child(pbench, ranks, argv):
+            families = argv[argv.index("--family") + 1].split(",")
+            group = "legacy" if families[0].startswith("dist_mixed_") else "native"
+            target = pathlib.Path(argv[argv.index("--csv") + 1])
+            target.write_text(HEADER + row(families[0], "fftw"))
+            pathlib.Path(str(target) + ".affinity").write_text(affinity(group))
+            return subprocess.CompletedProcess(argv, 0, stdout=self.sentinel)
+
+        return run_child
+
+    def run_main(self):
+        import contextlib
+        import io
+
+        argv = self.reporter.sys.argv
+        self.reporter.sys.argv = [
+            "split_launch", "--pbench", "/bin/true", "--ranks", "2", "--"
+        ] + self.argv
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                self.reporter.main()
+        finally:
+            self.reporter.sys.argv = argv
+        return output.getvalue()
+
+    def test_a_agreeing_affinity_publishes_the_merged_result(self):
+        self.reporter.run_child = self.fake_children(lambda name: "observed_cpus: 0-15\n")
+        self.assertEqual(
+            self.run_main(),
+            "verified 2 distributed cell(s) across 2 MPI rank(s): "
+            "all comparisons within tolerance\n",
+        )
+        self.assertEqual(
+            self.final.read_text(),
+            HEADER
+            + row("dist_c2c_a2a", "fftw")
+            + row("dist_mixed_c2c_r2r_a2a", "fftw"),
+        )
+        self.assertEqual(
+            (self.directory / "out.csv.affinity").read_text(), "observed_cpus: 0-15\n"
+        )
+        self.assertEqual(
+            sorted(p.name for p in self.directory.iterdir()),
+            ["out.csv", "out.csv.affinity"],
+        )
+
+    def test_a_disagreeing_affinity_publishes_no_csv(self):
+        self.final.write_text("previous result\n")
+        self.reporter.run_child = self.fake_children(
+            lambda name: "observed_cpus: {}\n".format("0-15" if name == "native" else "0-3")
+        )
+        with self.assertRaises(SystemExit):
+            self.run_main()
+        self.assertEqual(self.final.read_text(), "previous result\n")
+        self.assertEqual(sorted(p.name for p in self.directory.iterdir()), ["out.csv"])
 
 
 class SentinelTest(unittest.TestCase):
