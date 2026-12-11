@@ -23,6 +23,9 @@ use pencil_fft::{
 use crate::alloc_counter;
 use crate::{BenchScalar, CellOutcome, GateMetrics, Mode, ShapeSpec};
 
+#[cfg(measured_tenferro)]
+mod unified;
+
 fn process_grid_2d(size: usize) -> [usize; 2] {
     let mut p0 = 1;
     let mut d = 1;
@@ -393,7 +396,52 @@ pub struct DistCellSpec<'a> {
     pub mode: Mode,
 }
 
-pub fn run_distributed_cell<R>(
+fn cell_extra(spec: DistCellSpec<'_>) -> Result<ExtraShape, String> {
+    if spec.family.contains("rank9") {
+        ExtraShape::new([spec.batch, 1, 1, 1, 1, 1]).map_err(|e| e.to_string())
+    } else {
+        ExtraShape::new([spec.batch]).map_err(|e| e.to_string())
+    }
+}
+
+fn cell_method(family: &str) -> TransposeMethod {
+    if family.ends_with("_p2p") {
+        TransposeMethod::PointToPoint
+    } else {
+        TransposeMethod::AllToAllv
+    }
+}
+
+/// Charges the gate cell for its transport allocation windows, which stay outside the FFT
+/// engine under test.
+fn with_transport_allocs<R>(
+    world: &SimpleCommunicator,
+    topology: &Arc<MpiTopology<2>>,
+    spec: DistCellSpec<'_>,
+    outcome: CellOutcome,
+) -> Result<CellOutcome, String>
+where
+    R: BenchScalar + FftReal + Equivalence,
+    Complex<R>: Equivalence,
+{
+    let mut outcome = outcome;
+    if let CellOutcome::Gates(ref mut g) = outcome {
+        let (tfwd, tinv) = measure_route_transport_allocs::<R>(
+            world,
+            topology,
+            spec.shape.dims3()?,
+            &cell_extra(spec)?,
+            cell_method(spec.family),
+            spec.row == "fftw",
+            spec.family,
+        )?;
+        g.transport_fwd_by_rank = tfwd;
+        g.transport_inv_by_rank = tinv;
+    }
+    Ok(outcome)
+}
+
+fn run_legacy_distributed_cell<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
     spec: DistCellSpec<'_>,
@@ -432,8 +480,7 @@ where
         TransposeMethod::AllToAllv
     };
 
-    let extra_for_transport = extra.clone();
-    let mut outcome = match family {
+    let outcome = match family {
         "dist_c2c_a2a" | "dist_c2c_p2p" | "dist_c2c_rank9_a2a" | "dist_c2c_rank9_p2p" => {
             eval_dist_c2c_oop::<R>(world, topology, dims, extra, method, use_fftw, mode)
         }
@@ -473,20 +520,38 @@ where
         other => Err(format!("unknown distributed family {other:?}")),
     }?;
 
-    if let CellOutcome::Gates(ref mut g) = outcome {
-        let (tfwd, tinv) = measure_route_transport_allocs::<R>(
-            world,
-            topology,
-            dims,
-            &extra_for_transport,
-            method,
-            use_fftw,
-            family,
-        )?;
-        g.transport_fwd_by_rank = tfwd;
-        g.transport_inv_by_rank = tinv;
+    with_transport_allocs::<R>(world, topology, spec, outcome)
+}
+
+#[cfg(not(measured_tenferro))]
+pub fn run_distributed_cell<R>(
+    world: &SimpleCommunicator,
+    topology: &Arc<MpiTopology<2>>,
+    spec: DistCellSpec<'_>,
+) -> Result<CellOutcome, String>
+where
+    R: BenchScalar + FftReal + R2rScalar<Real = R> + Equivalence,
+    Complex<R>: Equivalence,
+{
+    run_legacy_distributed_cell::<R>(world, topology, spec)
+}
+
+/// Candidate build: the CPU FFT cells claimed by the unified engine run on `MpiFftPlan`,
+/// the rest keeps the legacy dispatch.
+#[cfg(measured_tenferro)]
+pub fn run_distributed_cell<R>(
+    world: &SimpleCommunicator,
+    topology: &Arc<MpiTopology<2>>,
+    spec: DistCellSpec<'_>,
+) -> Result<CellOutcome, String>
+where
+    R: BenchScalar + FftReal + R2rScalar<Real = R> + Equivalence + tenferro_tensor::TensorScalar,
+    Complex<R>: Equivalence + tenferro_tensor::TensorScalar,
+{
+    match unified::run_matched::<R>(world, topology, spec)? {
+        Some(outcome) => with_transport_allocs::<R>(world, topology, spec, outcome),
+        None => run_legacy_distributed_cell::<R>(world, topology, spec),
     }
-    Ok(outcome)
 }
 
 pub fn make_topology_2d(
