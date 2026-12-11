@@ -1,0 +1,97 @@
+schema_version: 1
+id: pencil-distributed
+description: |-
+  MPI-distributed 3D pencil FFT baseline suite for `pencil-rs` (`T0` and `tenferro-fft` unified
+  distributed engine candidates, `tensor4all/pencil-rs#232`). Measures 1, 4, and 6 MPI ranks
+  (1 thread per rank on 1, 4, and 6 pinned physical cores) across paired `f32` and `f64`,
+  `rustfft` and `fftw`, out-of-place and same-type in-place execution, and both `Alltoallv` and
+  `PointToPoint` transports across every family, covering C2C, R2C, standalone C2R (including real
+  reduction length `1`), R2R (DCT-II), DHT, mixed C2C+R2R and R2C+R2R, and logical rank `9`
+  (`3` spatial + `6` extra axes).
+invalidated_by:
+  - crates/pencil-array/**
+  - crates/pencil-fft/**
+  - crates/pencil-fftw/**
+  - Cargo.toml
+  - Cargo.lock
+stale_after: 20
+required_profiles: []
+optional_profiles:
+  - xeon6226r-cpu
+family_groups:
+  dist_main:
+    - dist_c2c_a2a
+    - dist_c2c_p2p
+    - dist_c2c_inplace_a2a
+    - dist_c2c_inplace_p2p
+    - dist_r2c_a2a
+    - dist_r2c_p2p
+    - dist_c2r_a2a
+    - dist_c2r_p2p
+    - dist_r2r_dct2_a2a
+    - dist_r2r_dct2_p2p
+    - dist_r2r_inplace_a2a
+    - dist_r2r_inplace_p2p
+    - dist_dht_a2a
+    - dist_dht_p2p
+    - dist_dht_inplace_a2a
+    - dist_dht_inplace_p2p
+    - dist_mixed_c2c_r2r_a2a
+    - dist_mixed_c2c_r2r_p2p
+    - dist_mixed_c2c_r2r_inplace_a2a
+    - dist_mixed_c2c_r2r_inplace_p2p
+    - dist_mixed_r2c_r2r_a2a
+    - dist_mixed_r2c_r2r_p2p
+  dist_len1:
+    - dist_r2c_a2a
+    - dist_r2c_p2p
+    - dist_c2r_a2a
+    - dist_c2r_p2p
+  dist_rank9:
+    - dist_c2c_rank9_a2a
+    - dist_c2c_rank9_p2p
+    - dist_c2c_rank9_inplace_a2a
+    - dist_c2c_rank9_inplace_p2p
+workloads:
+  name: MPI-distributed 3D pencil FFTs across Alltoallv and point-to-point transports
+  description: |-
+    Deterministic 3D real and complex distributed pencil fields across 1, 4, and 6 MPI ranks
+    (1 thread per rank). Before each timed iteration all ranks synchronize with `MPI_Barrier`,
+    execute a forward + inverse pair on pre-allocated workspace buffers, and aggregate the
+    iteration's wall time via `MPI_Allreduce(MPI_MAX)` so every sample in `samples_ms` is the
+    exact per-iteration maximum across MPI ranks.
+  source: |-
+    Synthesized deterministically inside `pbench` (`pbench/src/distributed.rs`) against the
+    pinned `pencil-rs` revision in `pins/pencil-rs.rev`.
+  known_blind_spots:
+    - "The `threads` axis in `campaign-toolkit` represents the MPI rank count (`1`, `4`, `6` processes at 1 thread per rank) launched via `mpiexec --oversubscribe --bind-to none -n <threads>` inside `pinned.sh`'s `taskset -c` cpuset."
+    - "During `E0` and `E1` coexistence (before `#2651` PR 2 `fftw` lands in `E2`), the new unified engine returns `Unsupported` for `fftw` + R2R/DHT; those rows must record `skipped` with an explicit note rather than falling back silently to CPU."
+runs:
+  - threads: [1, 4, 6]
+    cpu_sets:
+      xeon6226r-cpu: ["16", "16-19", "16-21"]
+    dtypes: [f32, f64]
+    engines: [rustfft, fftw]
+    populations:
+      - regime: dist-3d
+        groups: [dist_main]
+        n: ["32x32x32", "64x64x64"]
+        batch: [1]
+      - regime: dist-len1
+        groups: [dist_len1]
+        n: ["1x24x24"]
+        batch: [1]
+      - regime: dist-rank9
+        groups: [dist_rank9]
+        n: ["12x12x12"]
+        batch: [2]
+engines_doc:
+  rustfft:
+    provider: pencil-rs
+    summary: Distributed pencil FFTs using `RustFFT`/`RealFFT` local stages over `pencil-array` checked transports.
+    identity: the measured `pencil-rs` revision in `library.commit`, pinned by `pins/pencil-rs.rev`
+  fftw:
+    provider: pencil-rs
+    summary: Distributed pencil FFTs rebuilt via `.with_fftw(PlanOptions::default())` (`Estimate`, 1 thread per MPI rank).
+    identity: the measured `pencil-rs` revision in `library.commit` plus the host's runtime `libfftw3`/`libfftw3f` shared libraries
+    caveat: Emits `skipped` on hosts without both `f32` and `f64` FFTW runtimes, or for unified-engine `fftw` + R2R/DHT prior to `E2`.
