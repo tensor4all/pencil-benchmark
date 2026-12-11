@@ -1184,6 +1184,10 @@ def validate_gates_config(cfg: object, source: pathlib.Path) -> tuple[str, dict,
         raise ValueError(
             f"{source}: thresholds.allow_distributed_steady_alloc_increase must be boolean"
         )
+    if not isinstance(thresh.get("exclude_empty_cpu_engine_live_bytes", False), bool):
+        raise ValueError(
+            f"{source}: thresholds.exclude_empty_cpu_engine_live_bytes must be boolean"
+        )
     for ikey in (
         "max_local_plan_first_allocs",
         "max_local_plan_steady_allocs",
@@ -2258,6 +2262,15 @@ def validate_gate_cell_structure(
         raise ValueError(
             f"{label} {cell_key}: max_rank_peak_live_bytes={peak_live_b} must be positive (> 0)"
         )
+    parse_cpu_engine_peak_windows(
+        f"{label} {cell_key}",
+        metrics.get("cpu_engine_peak_windows"),
+        ranks,
+        family,
+        is_local,
+        is_t0_commit=is_t0_commit,
+        raw_peak_bytes=peak_live_b,
+    )
     for mf in ("plan_ms", "first_exec_ms"):
         mv = metrics.get(mf)
         if isinstance(mv, bool) or not isinstance(mv, (int, float)) or not math.isfinite(float(mv)) or float(mv) < 0.0:
@@ -2634,6 +2647,134 @@ def parse_rank_vec(cell_key: str, field: str, raw: object, expected_ranks: int) 
     return [int(x) for x in raw]
 
 
+# The declared exact family set whose measured plan builds a fresh empty `CpuEngine` inside
+# its gate window (`#235` E0): local `c2c_nd_inplace` and the unified C2C/R2C/C2R CPU and
+# native candidates. No other family may declare `cpu_engine_peak_windows`.
+CPU_ENGINE_PEAK_FAMILIES = frozenset(
+    {
+        "c2c_nd_inplace",
+        "dist_c2c_a2a",
+        "dist_c2c_p2p",
+        "dist_c2c_rank9_a2a",
+        "dist_c2c_rank9_p2p",
+        "dist_c2c_inplace_a2a",
+        "dist_c2c_inplace_p2p",
+        "dist_c2c_rank9_inplace_a2a",
+        "dist_c2c_rank9_inplace_p2p",
+        "dist_r2c_a2a",
+        "dist_r2c_p2p",
+        "dist_c2r_a2a",
+        "dist_c2r_p2p",
+    }
+)
+
+CPU_ENGINE_PEAK_FIELDS = (
+    "constructor_peak_bytes",
+    "constructor_retained_bytes",
+    "after_constructor_peak_bytes",
+)
+
+
+def parse_cpu_engine_peak_windows(
+    cell_key: str,
+    raw: object,
+    ranks: int,
+    family: str,
+    is_local: bool,
+    *,
+    is_t0_commit: bool,
+    raw_peak_bytes: int,
+) -> list[list[dict[str, int]]] | None:
+    """Validate the empty-`CpuEngine` peak split of one gate cell (`#235` E0).
+
+    Returns the windows in measurement order (`forward_first`, then `inverse_first` when the
+    cell measures two independent windows), or `None` when the cell declares none.
+    """
+    if raw is None:
+        return None
+    if is_t0_commit:
+        raise ValueError(
+            f"{cell_key}: T0 cells must not declare cpu_engine_peak_windows; the split is a "
+            "post-T0 candidate diagnostic, never a baseline adjustment"
+        )
+    if family not in CPU_ENGINE_PEAK_FAMILIES:
+        raise ValueError(
+            f"{cell_key}: family {family!r} is not in the declared cpu_engine_peak_windows "
+            f"family set {sorted(CPU_ENGINE_PEAK_FAMILIES)}"
+        )
+    expected_windows = 1 if (not is_local and "_inplace_" in family) else 2
+    if not isinstance(raw, dict) or set(raw) != {"forward_first", "inverse_first"}:
+        raise ValueError(
+            f"{cell_key}: cpu_engine_peak_windows={raw!r} must be a mapping of exactly "
+            "{forward_first, inverse_first}"
+        )
+    windows: list[list[dict[str, int]]] = []
+    for name in ("forward_first", "inverse_first"):
+        entries = raw[name]
+        if name == "inverse_first" and expected_windows == 1:
+            if entries is not None:
+                raise ValueError(
+                    f"{cell_key}: cpu_engine_peak_windows.inverse_first must be null for a "
+                    "family measured in one window"
+                )
+            continue
+        if not isinstance(entries, list) or len(entries) != ranks:
+            raise ValueError(
+                f"{cell_key}: cpu_engine_peak_windows.{name}={entries!r} must be a list of "
+                f"length {ranks}"
+            )
+        window: list[dict[str, int]] = []
+        for rank, entry in enumerate(entries):
+            if not isinstance(entry, dict) or set(entry) != set(CPU_ENGINE_PEAK_FIELDS):
+                raise ValueError(
+                    f"{cell_key}: cpu_engine_peak_windows.{name}[{rank}]={entry!r} must be a "
+                    f"mapping of exactly {list(CPU_ENGINE_PEAK_FIELDS)}"
+                )
+            parsed: dict[str, int] = {}
+            for field in CPU_ENGINE_PEAK_FIELDS:
+                value = entry[field]
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError(
+                        f"{cell_key}: cpu_engine_peak_windows.{name}[{rank}].{field}={value!r} "
+                        "must be a non-negative integer"
+                    )
+                parsed[field] = int(value)
+            if parsed["constructor_retained_bytes"] > parsed["constructor_peak_bytes"]:
+                raise ValueError(
+                    f"{cell_key}: cpu_engine_peak_windows.{name}[{rank}] retains "
+                    f"{parsed['constructor_retained_bytes']} B above its constructor peak "
+                    f"{parsed['constructor_peak_bytes']} B"
+                )
+            if parsed["constructor_retained_bytes"] >= parsed["after_constructor_peak_bytes"]:
+                raise ValueError(
+                    f"{cell_key}: cpu_engine_peak_windows.{name}[{rank}] after-constructor peak "
+                    f"{parsed['after_constructor_peak_bytes']} B does not exceed the retained "
+                    f"{parsed['constructor_retained_bytes']} B"
+                )
+            window.append(parsed)
+        windows.append(window)
+    recomputed = max(
+        max(entry["constructor_peak_bytes"], entry["after_constructor_peak_bytes"])
+        for window in windows
+        for entry in window
+    )
+    if recomputed != raw_peak_bytes:
+        raise ValueError(
+            f"{cell_key}: max_rank_peak_live_bytes={raw_peak_bytes} does not equal the "
+            f"recorded peak {recomputed} of max(constructor_peak, after_constructor_peak)"
+        )
+    return windows
+
+
+def cpu_engine_adjusted_peak_bytes(windows: list[list[dict[str, int]]]) -> int:
+    """Peak live bytes with the empty engine's retained bytes removed, per rank and window."""
+    return max(
+        entry["after_constructor_peak_bytes"] - entry["constructor_retained_bytes"]
+        for window in windows
+        for entry in window
+    )
+
+
 def check_verify_local_allocations(
     label: str,
     verified_local_allocs: dict[tuple[str, ...], tuple[int, int, int, int]],
@@ -2765,6 +2906,20 @@ def check_intrinsic_allocations(
                 raise ValueError(
                     f"{cell_key}: max_rank_peak_live_bytes={peak_b} must be positive (> 0)"
                 )
+            engine_windows = parse_cpu_engine_peak_windows(
+                cell_key,
+                metrics.get("cpu_engine_peak_windows"),
+                ranks,
+                family,
+                is_local,
+                is_t0_commit=is_t0_commit,
+                raw_peak_bytes=peak_b,
+            )
+            peak_effective = peak_b
+            if engine_windows is not None and thresh.get(
+                "exclude_empty_cpu_engine_live_bytes", False
+            ) is True:
+                peak_effective = cpu_engine_adjusted_peak_bytes(engine_windows)
             inv_indep_raw = metrics.get("inv_first_independent")
             if not isinstance(inv_indep_raw, bool):
                 raise ValueError(f"{cell_key}: inv_first_independent={inv_indep_raw!r} must be boolean")
@@ -2896,6 +3051,7 @@ def check_intrinsic_allocations(
             nt_pif,
             peak_b,
             inv_indep,
+            peak_effective,
         )
 
         if is_local:
@@ -3578,6 +3734,7 @@ def _evaluate_impl(
             b_nt_pif,
             b_bytes,
             b_inv_indep,
+            b_peak_effective,
         ) = base_parsed[cell_key]
         (
             cf,
@@ -3594,6 +3751,7 @@ def _evaluate_impl(
             c_nt_pif,
             c_bytes,
             c_inv_indep,
+            c_peak_effective,
         ) = cand_parsed[cell_key]
 
         if b_inv_indep and not c_inv_indep:
@@ -3633,11 +3791,16 @@ def _evaluate_impl(
                         f"inv={ci_b[r]} B (T0 {bi_b[r]} B), pif={cpif_b[r]} B (T0 {bpif_b[r]} B)"
                     )
 
-        if c_bytes > max_mem_ratio * b_bytes:
-            ratio = math.inf if b_bytes == 0 else (c_bytes / b_bytes)
+        if c_peak_effective > max_mem_ratio * b_peak_effective:
+            ratio = (
+                math.inf
+                if b_peak_effective == 0
+                else (c_peak_effective / b_peak_effective)
+            )
             failures.append(
-                f"peak live-byte regression {cell_key}: {c_bytes} B vs T0 {b_bytes} B "
-                f"({ratio:.4f}x > {max_mem_ratio:.2f}x)"
+                f"peak live-byte regression {cell_key}: {c_peak_effective} B vs T0 "
+                f"{b_peak_effective} B ({ratio:.4f}x > {max_mem_ratio:.2f}x) "
+                f"[raw candidate {c_bytes} B vs T0 {b_bytes} B]"
             )
 
     max_rt_ratio = float(thresh["max_median_runtime_ratio"])

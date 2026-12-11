@@ -34,6 +34,7 @@ use super::{
     dist_measure_inplace, dist_measure_oop, sample_rank_complex, sample_rank_real,
     seed_analytic_3d_hermitian, seed_complex_slice, seed_real_slice,
 };
+use crate::alloc_counter;
 use crate::{BenchScalar, CellOutcome, Mode};
 
 fn layout(method: TransposeMethod) -> DistributedLayout {
@@ -54,19 +55,21 @@ enum Provider {
 
 /// The serial CPU engine the caller hands to `*_with_engine`.
 ///
+/// `window` is the gate window this plan runs in: the empty engine construction is priced
+/// on its own there, and everything the provider install or the plan adds stays counted.
 /// The failure travels to the constructor as a `Result` so a rank that cannot load the
 /// provider fails the collective instead of quietly returning a CPU plan its peers would
 /// not agree to.
-fn engine(provider: Provider) -> Result<CpuEngine, MpiFftError> {
-    match provider {
-        Provider::Cpu => Ok(CpuEngine::serial()),
-        Provider::Fftw => {
-            let fftw = Fftw::load(FftwPlanning::Estimate, NonZeroUsize::MIN)?;
-            let mut engine = CpuEngine::serial();
-            fftw.install(&mut engine);
-            Ok(engine)
-        }
+fn engine(
+    provider: Provider,
+    window: Option<&mut alloc_counter::PeakWindow>,
+) -> Result<CpuEngine, MpiFftError> {
+    let mut engine = alloc_counter::capture_empty_cpu_engine(window);
+    if provider == Provider::Fftw {
+        let fftw = Fftw::load(FftwPlanning::Estimate, NonZeroUsize::MIN)?;
+        fftw.install(&mut engine);
     }
+    Ok(engine)
 }
 
 fn assert_same_route(
@@ -99,6 +102,7 @@ fn c2c_plan<R>(
     extra: &ExtraShape,
     method: TransposeMethod,
     provider: Provider,
+    window: Option<&mut alloc_counter::PeakWindow>,
 ) -> Result<MpiFftPlan<Complex<R>, Complex<R>, 3, 2>, String>
 where
     R: FftReal,
@@ -110,7 +114,7 @@ where
         extra.clone(),
         &FftnOptions::default(),
         layout(method),
-        engine(provider),
+        engine(provider, window),
     )
     .map_err(|e| e.to_string())
 }
@@ -121,6 +125,7 @@ fn r2c_plan<R>(
     extra: &ExtraShape,
     method: TransposeMethod,
     provider: Provider,
+    window: Option<&mut alloc_counter::PeakWindow>,
 ) -> Result<MpiFftPlan<R, Complex<R>, 3, 2>, String>
 where
     R: FftReal + TensorScalar,
@@ -133,7 +138,7 @@ where
         extra.clone(),
         &FftnOptions::default().axes(vec![1, 2, 0]),
         layout(method),
-        engine(provider),
+        engine(provider, window),
     )
     .map_err(|e| e.to_string())
 }
@@ -144,6 +149,7 @@ fn c2r_plan<R>(
     extra: &ExtraShape,
     method: TransposeMethod,
     provider: Provider,
+    window: Option<&mut alloc_counter::PeakWindow>,
 ) -> Result<MpiFftPlan<Complex<R>, R, 3, 2>, String>
 where
     R: FftReal + TensorScalar,
@@ -162,7 +168,7 @@ where
             .shape(Some(vec![dims[1], dims[2], dims[0]]))
             .norm(FftNorm::Forward),
         layout(method),
-        engine(provider),
+        engine(provider, window),
     )
     .map_err(|e| e.to_string())
 }
@@ -269,7 +275,7 @@ where
             method,
         )
         .map_err(|e| e.to_string())?;
-        let unified = c2c_plan::<R>(topology, dims, &extra, method, provider)?;
+        let unified = c2c_plan::<R>(topology, dims, &extra, method, provider, None)?;
         assert_same_route(
             "dist_c2c_oop",
             (unified.input_pencil(), unified.output_pencil(), &extra),
@@ -284,8 +290,10 @@ where
         dst: PencilArray<Complex<R>, 3, 2>,
         ws: MpiFftWorkspace<Complex<R>, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
-        let plan = c2c_plan::<R>(topology, dims, &extra, method, provider)?;
+    let build = |seed_mid: bool,
+                 window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
+        let plan = c2c_plan::<R>(topology, dims, &extra, method, provider, window)?;
         let mut src =
             PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_c())
                 .map_err(|e| e.to_string())?;
@@ -365,7 +373,7 @@ where
             method,
         )
         .map_err(|e| e.to_string())?;
-        let unified = c2c_plan::<R>(topology, dims, &extra, method, provider)?;
+        let unified = c2c_plan::<R>(topology, dims, &extra, method, provider, None)?;
         assert_same_route(
             "dist_c2c_inplace",
             (unified.input_pencil(), unified.output_pencil(), &extra),
@@ -381,8 +389,8 @@ where
     let run = MpiFftRunOptions::default();
     dist_measure_inplace(
         (world, mode),
-        || {
-            let plan = c2c_plan::<R>(topology, dims, &extra, method, provider)?;
+        |window: Option<&mut alloc_counter::PeakWindow>| {
+            let plan = c2c_plan::<R>(topology, dims, &extra, method, provider, window)?;
             let mut arr = plan.allocate_in_place().map_err(|e| e.to_string())?;
             {
                 let mut v = arr.view_mut().map_err(|e| e.to_string())?;
@@ -451,7 +459,7 @@ where
             method,
         )
         .map_err(|e| e.to_string())?;
-        let unified = r2c_plan::<R>(topology, dims, &extra, method, provider)?;
+        let unified = r2c_plan::<R>(topology, dims, &extra, method, provider, None)?;
         assert_same_route(
             "dist_r2c_oop",
             (unified.input_pencil(), unified.output_pencil(), &extra),
@@ -466,8 +474,10 @@ where
         dst: PencilArray<R, 3, 2>,
         ws: MpiFftWorkspace<Complex<R>, 3, 2, R>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
-        let plan = r2c_plan::<R>(topology, dims, &extra, method, provider)?;
+    let build = |seed_mid: bool,
+                 window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
+        let plan = r2c_plan::<R>(topology, dims, &extra, method, provider, window)?;
         let mut src =
             PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_r())
                 .map_err(|e| e.to_string())?;
@@ -549,7 +559,7 @@ where
             layout(method),
         )
         .map_err(|e| e.to_string())?;
-        let unified = c2r_plan::<R>(topology, dims, &extra, method, provider)?;
+        let unified = c2r_plan::<R>(topology, dims, &extra, method, provider, None)?;
         assert_same_route(
             "dist_c2r_oop",
             (unified.input_pencil(), unified.output_pencil(), &extra),
@@ -564,8 +574,10 @@ where
         spec_dst: PencilArray<Complex<R>, 3, 2>,
         ws: MpiFftWorkspace<Complex<R>, 3, 2, R>,
     }
-    let build = |seed_real_for_inv: bool| -> Result<State<R>, String> {
-        let plan = c2r_plan::<R>(topology, dims, &extra, method, provider)?;
+    let build = |seed_real_for_inv: bool,
+                 window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
+        let plan = c2r_plan::<R>(topology, dims, &extra, method, provider, window)?;
         let mut spec_src =
             PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_c())
                 .map_err(|e| e.to_string())?;
@@ -781,7 +793,9 @@ where
         ws: MpiFftWorkspace<R, 3, 2>,
         scale: f64,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let plan = real_same_plan::<R>(kind, topology, dims, extra.clone(), method)?;
         let mut src =
             PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_r())
@@ -875,7 +889,7 @@ where
     let run = MpiFftRunOptions::default();
     dist_measure_inplace(
         (world, mode),
-        || {
+        |_window: Option<&mut alloc_counter::PeakWindow>| {
             let plan = real_same_plan::<R>(kind, topology, dims, extra.clone(), method)?;
             let mut arr = plan.allocate_in_place().map_err(|e| e.to_string())?;
             {

@@ -65,6 +65,17 @@ pub struct GateMetrics {
     pub transport_fwd_by_rank: Vec<usize>,
     pub transport_inv_by_rank: Vec<usize>,
     pub max_rank_peak_live_bytes: usize,
+    /// Per-window, per-rank split of the empty `CpuEngine` the plan was handed. `None` for
+    /// every cell that builds no engine, which then keeps the raw peak metric alone.
+    pub cpu_engine_peak_windows: Option<CpuEnginePeakWindows>,
+}
+
+/// The empty-`CpuEngine` footprint of each peak window a cell measured, in rank order.
+#[derive(Clone, Debug)]
+pub struct CpuEnginePeakWindows {
+    pub forward_first: Vec<alloc_counter::CpuEnginePeak>,
+    /// `None` for a cell that measures one window (distributed in-place).
+    pub inverse_first: Option<Vec<alloc_counter::CpuEnginePeak>>,
 }
 
 pub enum CellOutcome {
@@ -599,6 +610,32 @@ fn vec_usize_json(v: &[usize]) -> String {
     format!("[{}]", items.join(","))
 }
 
+fn cpu_engine_peak_json(v: &[alloc_counter::CpuEnginePeak]) -> String {
+    let items: Vec<String> = v
+        .iter()
+        .map(|p| {
+            format!(
+                "{{\"constructor_peak_bytes\": {}, \"constructor_retained_bytes\": {}, \"after_constructor_peak_bytes\": {}}}",
+                p.constructor_peak_bytes, p.constructor_retained_bytes, p.after_constructor_peak_bytes
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn cpu_engine_peak_windows_json(w: Option<&CpuEnginePeakWindows>) -> String {
+    match w {
+        None => "null".to_string(),
+        Some(w) => format!(
+            "{{\"forward_first\": {}, \"inverse_first\": {}}}",
+            cpu_engine_peak_json(&w.forward_first),
+            w.inverse_first
+                .as_deref()
+                .map_or_else(|| "null".to_string(), cpu_engine_peak_json)
+        ),
+    }
+}
+
 fn opt_vec_usize_json(v: Option<&[usize]>) -> String {
     v.map_or_else(|| "null".to_string(), vec_usize_json)
 }
@@ -631,7 +668,7 @@ fn write_gates_json(
         let comma = if idx + 1 == entries.len() { "" } else { "," };
         writeln!(
             f,
-            "    \"{}\": {{\"plan_ms\": {:.6}, \"first_exec_ms\": {:.6}, \"fwd_first_by_rank\": {}, \"fwd_steady_by_rank\": {}, \"post_fwd_inv_first_by_rank\": {}, \"post_fwd_inv_steady_by_rank\": {}, \"inv_first_independent\": {}, \"inv_first_by_rank\": {}, \"post_inv_fwd_first_by_rank\": {}, \"inv_steady_by_rank\": {}, \"post_inv_fwd_steady_by_rank\": {}, \"fwd_first_bytes_by_rank\": {}, \"fwd_steady_bytes_by_rank\": {}, \"post_fwd_inv_first_bytes_by_rank\": {}, \"post_fwd_inv_steady_bytes_by_rank\": {}, \"inv_first_bytes_by_rank\": {}, \"post_inv_fwd_first_bytes_by_rank\": {}, \"inv_steady_bytes_by_rank\": {}, \"post_inv_fwd_steady_bytes_by_rank\": {}, \"transport_fwd_by_rank\": {}, \"transport_inv_by_rank\": {}, \"max_rank_peak_live_bytes\": {}}}{}",
+            "    \"{}\": {{\"plan_ms\": {:.6}, \"first_exec_ms\": {:.6}, \"fwd_first_by_rank\": {}, \"fwd_steady_by_rank\": {}, \"post_fwd_inv_first_by_rank\": {}, \"post_fwd_inv_steady_by_rank\": {}, \"inv_first_independent\": {}, \"inv_first_by_rank\": {}, \"post_inv_fwd_first_by_rank\": {}, \"inv_steady_by_rank\": {}, \"post_inv_fwd_steady_by_rank\": {}, \"fwd_first_bytes_by_rank\": {}, \"fwd_steady_bytes_by_rank\": {}, \"post_fwd_inv_first_bytes_by_rank\": {}, \"post_fwd_inv_steady_bytes_by_rank\": {}, \"inv_first_bytes_by_rank\": {}, \"post_inv_fwd_first_bytes_by_rank\": {}, \"inv_steady_bytes_by_rank\": {}, \"post_inv_fwd_steady_bytes_by_rank\": {}, \"transport_fwd_by_rank\": {}, \"transport_inv_by_rank\": {}, \"max_rank_peak_live_bytes\": {}, \"cpu_engine_peak_windows\": {}}}{}",
             key.replace('"', "\\\""),
             g.plan_ms,
             g.first_exec_ms,
@@ -655,6 +692,7 @@ fn write_gates_json(
             vec_usize_json(&g.transport_fwd_by_rank),
             vec_usize_json(&g.transport_inv_by_rank),
             g.max_rank_peak_live_bytes,
+            cpu_engine_peak_windows_json(g.cpu_engine_peak_windows.as_ref()),
             comma
         )
         .map_err(|e| e.to_string())?;

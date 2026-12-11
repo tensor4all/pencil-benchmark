@@ -21,7 +21,7 @@ use pencil_fft::{
 };
 
 use crate::alloc_counter;
-use crate::{BenchScalar, CellOutcome, GateMetrics, Mode, ShapeSpec};
+use crate::{BenchScalar, CellOutcome, CpuEnginePeakWindows, GateMetrics, Mode, ShapeSpec};
 
 #[cfg(measured_tenferro)]
 mod unified;
@@ -68,6 +68,49 @@ fn gather_ranks_u64(world: &SimpleCommunicator, local: u64) -> Vec<usize> {
         world.process_at_rank(0).gather_into(&local);
         Vec::new()
     }
+}
+
+/// Rank-ordered empty-`CpuEngine` footprint of one gate window, or `None` when the window
+/// built no engine. Every rank must agree on that presence, and the gather runs only when it
+/// is present.
+fn gather_engine_peaks(
+    world: &SimpleCommunicator,
+    local: Option<alloc_counter::CpuEnginePeak>,
+) -> Result<Option<Vec<alloc_counter::CpuEnginePeak>>, String> {
+    let present = u64::from(local.is_some());
+    let mut min_present = present;
+    let mut max_present = present;
+    world.all_reduce_into(&present, &mut min_present, SystemOperation::min());
+    world.all_reduce_into(&present, &mut max_present, SystemOperation::max());
+    if min_present != max_present {
+        return Err(
+            "cpu_engine_peak_windows presence differs across MPI ranks for one gate window"
+                .to_string(),
+        );
+    }
+    let Some(local) = local else {
+        return Ok(None);
+    };
+    let ctor_peak = gather_ranks_u64(world, local.constructor_peak_bytes as u64);
+    let ctor_retained = gather_ranks_u64(world, local.constructor_retained_bytes as u64);
+    let after = gather_ranks_u64(world, local.after_constructor_peak_bytes as u64);
+    Ok(Some(
+        ctor_peak
+            .iter()
+            .zip(ctor_retained.iter())
+            .zip(after.iter())
+            .map(
+                |(
+                    (&constructor_peak_bytes, &constructor_retained_bytes),
+                    &after_constructor_peak_bytes,
+                )| alloc_counter::CpuEnginePeak {
+                    constructor_peak_bytes,
+                    constructor_retained_bytes,
+                    after_constructor_peak_bytes,
+                },
+            )
+            .collect(),
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -826,7 +869,7 @@ fn dist_timed_loop<P>(
 
 fn dist_measure_oop<P, V>(
     (world, mode): (&SimpleCommunicator, Mode),
-    build: impl Fn(bool) -> Result<P, String>,
+    build: impl Fn(bool, Option<&mut alloc_counter::PeakWindow>) -> Result<P, String>,
     prep_verify: impl FnOnce(&SimpleCommunicator, &P) -> Result<V, String>,
     mut step_fwd: impl FnMut(&mut P) -> Result<(), String>,
     verify_fwd: impl FnOnce(&SimpleCommunicator, &P, V) -> Result<(), String>,
@@ -836,9 +879,9 @@ fn dist_measure_oop<P, V>(
     match mode {
         Mode::Gates => {
             world.barrier();
-            let win1_base = alloc_counter::reset_window();
+            let mut win1 = alloc_counter::PeakWindow::start();
             let t_plan = Instant::now();
-            let mut st_fwd = build(false)?;
+            let mut st_fwd = build(false, Some(&mut win1))?;
             let plan_ms = allreduce_max_f64(world, t_plan.elapsed().as_secs_f64() * 1e3);
 
             world.barrier();
@@ -863,15 +906,13 @@ fn dist_measure_oop<P, V>(
             step_inv(&mut st_fwd)?;
             let post_win1 = alloc_counter::snapshot();
 
-            let peak_win1 = post_win1
-                .peak_live_bytes
-                .saturating_sub(win1_base.live_bytes) as u64;
+            let peak_win1 = win1.finish(post_win1);
             verify_roundtrip(world, &st_fwd)?;
             drop(st_fwd);
 
             world.barrier();
-            let win2_base = alloc_counter::reset_window();
-            let mut st_inv = build(true)?;
+            let mut win2 = alloc_counter::PeakWindow::start();
+            let mut st_inv = build(true, Some(&mut win2))?;
             world.barrier();
             let pre_i1 = alloc_counter::snapshot();
             step_inv(&mut st_inv)?;
@@ -891,9 +932,7 @@ fn dist_measure_oop<P, V>(
             let pre_pif2 = alloc_counter::snapshot();
             step_fwd(&mut st_inv)?;
             let post_pif2 = alloc_counter::snapshot();
-            let peak_win2 = post_pif2
-                .peak_live_bytes
-                .saturating_sub(win2_base.live_bytes) as u64;
+            let peak_win2 = win2.finish(post_pif2);
             drop(st_inv);
 
             let f1 = post_f1.alloc_calls.saturating_sub(pre_f1.alloc_calls) as u64;
@@ -912,7 +951,20 @@ fn dist_measure_oop<P, V>(
             let pifb1 = post_pif1.alloc_bytes.saturating_sub(pre_pif1.alloc_bytes) as u64;
             let ib2 = post_i2.alloc_bytes.saturating_sub(pre_i2.alloc_bytes) as u64;
             let pifb2 = post_pif2.alloc_bytes.saturating_sub(pre_pif2.alloc_bytes) as u64;
-            let local_peak = peak_win1.max(peak_win2);
+            let local_peak = peak_win1.0.max(peak_win2.0) as u64;
+            let cpu_engine_peak_windows = match (peak_win1.1, peak_win2.1) {
+                (Some(a), Some(b)) => Some(CpuEnginePeakWindows {
+                    forward_first: gather_engine_peaks(world, Some(a))?.unwrap_or_default(),
+                    inverse_first: Some(gather_engine_peaks(world, Some(b))?.unwrap_or_default()),
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err(
+                        "one out-of-place gate window built a CpuEngine and the other did not"
+                            .to_string(),
+                    );
+                }
+            };
 
             Ok(CellOutcome::Gates(Box::new(GateMetrics {
                 plan_ms,
@@ -937,10 +989,11 @@ fn dist_measure_oop<P, V>(
                 transport_fwd_by_rank: Vec::new(),
                 transport_inv_by_rank: Vec::new(),
                 max_rank_peak_live_bytes: allreduce_max_u64(world, local_peak) as usize,
+                cpu_engine_peak_windows,
             })))
         }
         Mode::Verify => {
-            let mut st = build(false)?;
+            let mut st = build(false, None)?;
             let vprep = prep_verify(world, &st)?;
             step_fwd(&mut st)?;
             verify_fwd(world, &st, vprep)?;
@@ -956,7 +1009,7 @@ fn dist_measure_oop<P, V>(
             })
         }
         Mode::Run { prime_ms, reps } => {
-            let mut st = build(false)?;
+            let mut st = build(false, None)?;
             let samples = dist_timed_loop(world, prime_ms, reps, &mut st, step_fwd, step_inv)?;
             Ok(CellOutcome::Timed(samples))
         }
@@ -965,7 +1018,7 @@ fn dist_measure_oop<P, V>(
 
 fn dist_measure_inplace<P, V>(
     (world, mode): (&SimpleCommunicator, Mode),
-    build: impl Fn() -> Result<P, String>,
+    build: impl Fn(Option<&mut alloc_counter::PeakWindow>) -> Result<P, String>,
     prep_verify: impl FnOnce(&SimpleCommunicator, &P) -> Result<V, String>,
     mut step_fwd: impl FnMut(&mut P) -> Result<(), String>,
     verify_fwd: impl FnOnce(&SimpleCommunicator, &P, V) -> Result<(), String>,
@@ -975,9 +1028,9 @@ fn dist_measure_inplace<P, V>(
     match mode {
         Mode::Gates => {
             world.barrier();
-            let win_base = alloc_counter::reset_window();
+            let mut window = alloc_counter::PeakWindow::start();
             let t_plan = Instant::now();
-            let mut st = build()?;
+            let mut st = build(Some(&mut window))?;
             let plan_ms = allreduce_max_f64(world, t_plan.elapsed().as_secs_f64() * 1e3);
 
             world.barrier();
@@ -1002,8 +1055,7 @@ fn dist_measure_inplace<P, V>(
             step_inv(&mut st)?;
             let post_i2 = alloc_counter::snapshot();
 
-            let local_peak_delta =
-                post_i2.peak_live_bytes.saturating_sub(win_base.live_bytes) as u64;
+            let local_peak_delta = window.finish(post_i2);
             verify_roundtrip(world, &st)?;
 
             let f1 = post_f1.alloc_calls.saturating_sub(pre_f1.alloc_calls) as u64;
@@ -1037,11 +1089,18 @@ fn dist_measure_inplace<P, V>(
                 post_inv_fwd_steady_bytes_by_rank: None,
                 transport_fwd_by_rank: Vec::new(),
                 transport_inv_by_rank: Vec::new(),
-                max_rank_peak_live_bytes: allreduce_max_u64(world, local_peak_delta) as usize,
+                max_rank_peak_live_bytes: allreduce_max_u64(world, local_peak_delta.0 as u64)
+                    as usize,
+                cpu_engine_peak_windows: gather_engine_peaks(world, local_peak_delta.1)?.map(
+                    |peaks| CpuEnginePeakWindows {
+                        forward_first: peaks,
+                        inverse_first: None,
+                    },
+                ),
             })))
         }
         Mode::Verify => {
-            let mut st = build()?;
+            let mut st = build(None)?;
             let vprep = prep_verify(world, &st)?;
             step_fwd(&mut st)?;
             verify_fwd(world, &st, vprep)?;
@@ -1057,7 +1116,7 @@ fn dist_measure_inplace<P, V>(
             })
         }
         Mode::Run { prime_ms, reps } => {
-            let mut st = build()?;
+            let mut st = build(None)?;
             let samples = dist_timed_loop(world, prime_ms, reps, &mut st, step_fwd, step_inv)?;
             Ok(CellOutcome::Timed(samples))
         }
@@ -1178,7 +1237,9 @@ where
         dst: PencilArray<Complex<R>, 3, 2>,
         ws: C2cOutOfPlaceWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let base = C2cPlan::<R, 3, 2>::from_shape_with_method(
             Arc::clone(topology),
             dims,
@@ -1263,7 +1324,7 @@ where
     }
     dist_measure_inplace(
         (world, mode),
-        || {
+        |_window: Option<&mut alloc_counter::PeakWindow>| {
             let base = C2cPlan::<R, 3, 2>::from_shape_with_method(
                 Arc::clone(topology),
                 dims,
@@ -1488,7 +1549,9 @@ where
         dst: PencilArray<R, 3, 2>,
         ws: R2cWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let plan = make_plan()?;
         let mut src = plan.allocate_input().map_err(|e| e.to_string())?;
         let mut mid = plan.allocate_output().map_err(|e| e.to_string())?;
@@ -1581,7 +1644,9 @@ where
         spec_dst: PencilArray<Complex<R>, 3, 2>,
         ws: C2rWorkspace<R, 3, 2>,
     }
-    let build = |seed_real_for_inv: bool| -> Result<State<R>, String> {
+    let build = |seed_real_for_inv: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let plan = make_plan()?;
         let mut spec_src = plan.allocate_input().map_err(|e| e.to_string())?;
         let mut real_mid = plan.allocate_output().map_err(|e| e.to_string())?;
@@ -1643,7 +1708,9 @@ where
         dst: PencilArray<R, 3, 2>,
         ws: R2rWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let base = R2rPlan::<R, 3, 2>::from_shape_with_method(
             Arc::clone(topology),
             dims,
@@ -1731,7 +1798,7 @@ where
     }
     dist_measure_inplace(
         (world, mode),
-        || {
+        |_window: Option<&mut alloc_counter::PeakWindow>| {
             let base = R2rPlan::<R, 3, 2>::from_shape_with_method(
                 Arc::clone(topology),
                 dims,
@@ -1811,7 +1878,9 @@ where
         dst: PencilArray<R, 3, 2>,
         ws: R2rWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let base = DhtPlan::<R, 3, 2>::from_shape_with_method(
             Arc::clone(topology),
             dims,
@@ -1897,7 +1966,7 @@ where
     }
     dist_measure_inplace(
         (world, mode),
-        || {
+        |_window: Option<&mut alloc_counter::PeakWindow>| {
             let base = DhtPlan::<R, 3, 2>::from_shape_with_method(
                 Arc::clone(topology),
                 dims,
@@ -1983,7 +2052,9 @@ where
         dst: PencilArray<Complex<R>, 3, 2>,
         ws: MixedC2cWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let base = MixedC2cPlan::<R, 3, 2>::from_shape_with_method(
             Arc::clone(topology),
             dims,
@@ -2075,7 +2146,7 @@ where
     }
     dist_measure_inplace(
         (world, mode),
-        || {
+        |_window: Option<&mut alloc_counter::PeakWindow>| {
             let base = MixedC2cPlan::<R, 3, 2>::from_shape_with_method(
                 Arc::clone(topology),
                 dims,
@@ -2206,7 +2277,9 @@ where
         dst: PencilArray<R, 3, 2>,
         ws: MixedR2cWorkspace<R, 3, 2>,
     }
-    let build = |seed_mid: bool| -> Result<State<R>, String> {
+    let build = |seed_mid: bool,
+                 _window: Option<&mut alloc_counter::PeakWindow>|
+     -> Result<State<R>, String> {
         let plan = make_plan()?;
         let mut src = plan.allocate_input().map_err(|e| e.to_string())?;
         let mut mid = plan.allocate_output().map_err(|e| e.to_string())?;

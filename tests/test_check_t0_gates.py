@@ -3309,6 +3309,288 @@ class CheckT0GatesContractTests(unittest.TestCase):
                 l_dps,
             )
 
+    def test_empty_cpu_engine_peak_split_raw_and_adjusted_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            gates_yaml = setup_mini_repo(repo)
+            nd32 = "local-3d/c2c_nd_inplace/f64//32/32/32/1/rustfft/1"
+            oop = "dist-3d/dist_c2c_p2p/f64//32/32/32/1/rustfft/4"
+            ip = "dist-3d/dist_c2c_inplace_p2p/f64//32/32/32/1/rustfft/4"
+
+            def windows(fwd, inv=None):
+                return {"forward_first": fwd, "inverse_first": inv}
+
+            def rank(ctor_peak, retained, after):
+                return {
+                    "constructor_peak_bytes": ctor_peak,
+                    "constructor_retained_bytes": retained,
+                    "after_constructor_peak_bytes": after,
+                }
+
+            base = repo / "base"
+            write_declared_suite_run(repo, base, "mini-local", peak_bytes=500_000)
+            base_dist = repo / "base_dist"
+            write_declared_suite_run(repo, base_dist, "mini-dist", peak_bytes=500_000)
+
+            # A candidate whose raw peak exceeds T0 by 4% but whose plan-only peak does not:
+            # the first window pays the empty engine, the second does not.
+            cand = repo / "cand"
+            cand_raw = 520_000
+            write_declared_suite_run(
+                repo,
+                cand,
+                "mini-local",
+                commit="b" * 40,
+                elf_sha="c" * 64,
+                peak_bytes=500_000,
+                gate_cell_overrides={
+                    nd32: {
+                        "max_rank_peak_live_bytes": cand_raw,
+                        "cpu_engine_peak_windows": windows(
+                            [rank(20_500, 11_696, cand_raw)],
+                            [rank(11_696, 11_696, 500_000)],
+                        ),
+                    }
+                },
+            )
+            rc_raw, l_raw = CHECKER.evaluate(
+                gates_yaml,
+                base,
+                cand,
+                base / "gates.json",
+                cand / "gates.json",
+                repo_root=repo,
+            )
+            self.assertEqual(rc_raw, 0, l_raw)
+
+            # The trusted flag off keeps the raw 1.02 comparison, so the same bytes fail.
+            flag_off = yaml.safe_load(gates_yaml.read_text(encoding="utf-8"))
+            flag_off["thresholds"]["exclude_empty_cpu_engine_live_bytes"] = False
+            gates_yaml_off = repo / "t0-gates-flag-off.yaml"
+            gates_yaml_off.write_text(yaml.safe_dump(flag_off, sort_keys=False), encoding="utf-8")
+            rc_off, l_off = CHECKER.evaluate(
+                gates_yaml_off,
+                base,
+                cand,
+                base / "gates.json",
+                cand / "gates.json",
+                repo_root=repo,
+            )
+            self.assertEqual(rc_off, 1, l_off)
+            self.assertTrue(any("peak live-byte regression" in line for line in l_off), l_off)
+            self.assertTrue(
+                any(f"[raw candidate {cand_raw} B" in line for line in l_off), l_off
+            )
+
+            # Adjusted scope: the biggest constructor peak of the two windows still counts, so
+            # a plan-only peak above T0 fails even with the flag on.
+            cand_ctor_dominant = repo / "cand_ctor_dominant"
+            write_declared_suite_run(
+                repo,
+                cand_ctor_dominant,
+                "mini-local",
+                commit="b" * 40,
+                elf_sha="c" * 64,
+                peak_bytes=500_000,
+                gate_cell_overrides={
+                    nd32: {
+                        "max_rank_peak_live_bytes": 560_000,
+                        "cpu_engine_peak_windows": windows(
+                            [rank(560_000, 11_696, 540_000)],
+                            [rank(11_696, 11_696, 500_000)],
+                        ),
+                    }
+                },
+            )
+            rc_ctor, l_ctor = CHECKER.evaluate(
+                gates_yaml,
+                base,
+                cand_ctor_dominant,
+                base / "gates.json",
+                cand_ctor_dominant / "gates.json",
+                repo_root=repo,
+            )
+            self.assertEqual(rc_ctor, 1, l_ctor)
+            self.assertTrue(any("peak live-byte regression" in line for line in l_ctor), l_ctor)
+
+            # Every consistency rule of the split is enforced.
+            def expect_reject(overrides, needle: str) -> None:
+                run = repo / f"reject-{abs(hash(needle)) % 10**8}"
+                write_declared_suite_run(
+                    repo,
+                    run,
+                    "mini-local",
+                    commit="b" * 40,
+                    elf_sha="c" * 64,
+                    peak_bytes=500_000,
+                    gate_cell_overrides={
+                        nd32: {"max_rank_peak_live_bytes": 520_000, **overrides}
+                    },
+                )
+                rc, lines = CHECKER.evaluate(
+                    gates_yaml,
+                    base,
+                    run,
+                    base / "gates.json",
+                    run / "gates.json",
+                    repo_root=repo,
+                )
+                self.assertEqual(rc, 1, lines)
+                self.assertTrue(any(needle in line for line in lines), (needle, lines))
+
+            def both(first):
+                return windows(first, list(first))
+
+            expect_reject(
+                {"cpu_engine_peak_windows": both([rank(520_000, 520_001, 520_000)])},
+                "retains 520001 B above its constructor peak",
+            )
+            expect_reject(
+                {"cpu_engine_peak_windows": both([rank(520_000, 11_696, 11_696)])},
+                "does not exceed the retained",
+            )
+            expect_reject(
+                {"cpu_engine_peak_windows": both([rank(20_000, 11_696, 500_000)])},
+                "does not equal the recorded peak",
+            )
+            expect_reject(
+                {"cpu_engine_peak_windows": windows([rank(520_000, 11_696, 520_000)], [])},
+                "must be a list of length 1",
+            )
+            expect_reject(
+                {"cpu_engine_peak_windows": both([rank(True, 11_696, 520_000)])},
+                "must be a non-negative integer",
+            )
+            expect_reject(
+                {"cpu_engine_peak_windows": {"forward_first": [rank(520_000, 11_696, 520_000)]}},
+                "must be a mapping of exactly",
+            )
+
+            # A one-window in-place cell must not claim an inverse-first window, and a
+            # family outside the declared set may not carry the field at all.
+            cand_ip = repo / "cand_ip"
+            write_declared_suite_run(
+                repo,
+                cand_ip,
+                "mini-dist",
+                commit="b" * 40,
+                elf_sha="c" * 64,
+                peak_bytes=500_000,
+                paired_t0_dir=base_dist,
+                gate_cell_overrides={
+                    ip: {
+                        "max_rank_peak_live_bytes": 520_000,
+                        "cpu_engine_peak_windows": windows(
+                            [rank(520_000, 11_696, 520_000)] * 4
+                        ),
+                    }
+                },
+            )
+            rc_ip_ok, l_ip_ok = CHECKER.evaluate(
+                gates_yaml,
+                base_dist,
+                cand_ip,
+                base_dist / "gates.json",
+                cand_ip / "gates.json",
+                repo_root=repo,
+            )
+            self.assertEqual(rc_ip_ok, 0, l_ip_ok)
+
+            cand_ip_bad = repo / "cand_ip_bad"
+            write_declared_suite_run(
+                repo,
+                cand_ip_bad,
+                "mini-dist",
+                commit="b" * 40,
+                elf_sha="c" * 64,
+                peak_bytes=500_000,
+                paired_t0_dir=base_dist,
+                gate_cell_overrides={
+                    ip: {
+                        "max_rank_peak_live_bytes": 520_000,
+                        "cpu_engine_peak_windows": windows(
+                            [rank(520_000, 11_696, 520_000)] * 4,
+                            [rank(520_000, 11_696, 520_000)] * 4,
+                        ),
+                    }
+                },
+            )
+            rc_ip_bad, l_ip_bad = CHECKER.evaluate(
+                gates_yaml,
+                base_dist,
+                cand_ip_bad,
+                base_dist / "gates.json",
+                cand_ip_bad / "gates.json",
+                repo_root=repo,
+            )
+            self.assertEqual(rc_ip_bad, 1, l_ip_bad)
+            self.assertTrue(
+                any("inverse_first must be null" in line for line in l_ip_bad), l_ip_bad
+            )
+
+            # A family outside the declared set may not carry the split at all, even when the
+            # split itself is consistent.
+            off_set = "local-1d/c2c_1d/f64//63/63//1/rustfft/1"
+            cand_off_set = repo / "cand_off_set"
+            write_declared_suite_run(
+                repo,
+                cand_off_set,
+                "mini-local",
+                commit="b" * 40,
+                elf_sha="c" * 64,
+                peak_bytes=500_000,
+                gate_cell_overrides={
+                    off_set: {
+                        "max_rank_peak_live_bytes": 520_000,
+                        "cpu_engine_peak_windows": windows(
+                            [rank(520_000, 11_696, 520_000)],
+                            [rank(520_000, 11_696, 520_000)],
+                        ),
+                    }
+                },
+            )
+            rc_off_set, l_off_set = CHECKER.evaluate(
+                gates_yaml,
+                base,
+                cand_off_set,
+                base / "gates.json",
+                cand_off_set / "gates.json",
+                repo_root=repo,
+            )
+            self.assertEqual(rc_off_set, 1, l_off_set)
+            self.assertTrue(
+                any("is not in the declared cpu_engine_peak_windows family set" in line for line in l_off_set),
+                l_off_set,
+            )
+
+            # A T0 baseline may never carry the split.
+            base_split = repo / "base_split"
+            write_declared_suite_run(
+                repo,
+                base_split,
+                "mini-local",
+                peak_bytes=500_000,
+                gate_cell_overrides={
+                    nd32: {
+                        "max_rank_peak_live_bytes": 500_000,
+                        "cpu_engine_peak_windows": windows([rank(500_000, 11_696, 500_000)]),
+                    }
+                },
+            )
+            rc_t0, l_t0 = CHECKER.evaluate(
+                gates_yaml,
+                base_split,
+                base_split,
+                base_split / "gates.json",
+                base_split / "gates.json",
+                repo_root=repo,
+            )
+            self.assertEqual(rc_t0, 1, l_t0)
+            self.assertTrue(
+                any("T0 cells must not declare cpu_engine_peak_windows" in line for line in l_t0),
+                l_t0,
+            )
+
     def test_peak_bytes_runtime_waivers_and_publish_wrapper_enforcement(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = pathlib.Path(tmp)
@@ -3723,6 +4005,25 @@ class CheckT0GatesContractTests(unittest.TestCase):
             )
 
             ref_gates = json.loads((cand_dir / "gates.json").read_text(encoding="utf-8"))
+            # (E0) record_gates.py must carry the empty-CpuEngine peak split through unchanged.
+            split_cell = "local-3d/c2c_nd_inplace/f64//32/32/32/1/rustfft/1"
+            split_peak = ref_gates["cells"][split_cell]["max_rank_peak_live_bytes"]
+            ref_gates["cells"][split_cell]["cpu_engine_peak_windows"] = {
+                "forward_first": [
+                    {
+                        "constructor_peak_bytes": 11_696,
+                        "constructor_retained_bytes": 11_696,
+                        "after_constructor_peak_bytes": split_peak,
+                    }
+                ],
+                "inverse_first": [
+                    {
+                        "constructor_peak_bytes": 11_696,
+                        "constructor_retained_bytes": 11_696,
+                        "after_constructor_peak_bytes": split_peak,
+                    }
+                ],
+            }
             ext_bin = repo / "ext-target-bin"
             ext_bin.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(cand_dir / "Cargo.lock.resolved", ext_bin / "Cargo.lock.resolved")
@@ -3853,6 +4154,12 @@ class CheckT0GatesContractTests(unittest.TestCase):
             self.assertFalse((cand_dir / ".record_gates.lock").exists())
             for expected_file in ("gates.json", "pbench-launch", "Cargo.lock.resolved", "suite.yaml"):
                 self.assertTrue((cand_dir / expected_file).is_file(), expected_file)
+
+            recorded = json.loads((cand_dir / "gates.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                recorded["cells"][split_cell]["cpu_engine_peak_windows"],
+                ref_gates["cells"][split_cell]["cpu_engine_peak_windows"],
+            )
 
             rc_eval, l_eval = CHECKER.evaluate(
                 gates_yaml,

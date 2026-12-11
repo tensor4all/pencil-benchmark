@@ -151,6 +151,76 @@ pub fn reset_window() -> AllocSnapshot {
     GLOBAL_STATE.reset_window()
 }
 
+/// One gate window's empty `CpuEngine` construction cost, as increments over the window's
+/// first `live_bytes` baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuEnginePeak {
+    pub constructor_peak_bytes: usize,
+    pub constructor_retained_bytes: usize,
+    pub after_constructor_peak_bytes: usize,
+}
+
+/// One gate window's peak accounting, split at the empty `CpuEngine` its plan is handed.
+///
+/// A window that builds no engine keeps raw peak live bytes exactly as before the split.
+pub struct PeakWindow {
+    base_live_bytes: usize,
+    engine: Option<CpuEnginePeak>,
+}
+
+impl PeakWindow {
+    /// Opens a window and restarts the high-water mark at the current live bytes.
+    pub fn start() -> Self {
+        let base = reset_window();
+        Self {
+            base_live_bytes: base.live_bytes,
+            engine: None,
+        }
+    }
+
+    /// Prices `build` (an empty engine construction) on its own, then restarts the
+    /// high-water mark so the plan, workspace and execution that follow are measured on top
+    /// of what the engine retains instead of inside it.
+    #[cfg(measured_tenferro)]
+    pub fn capture_engine<T>(&mut self, build: impl FnOnce() -> T) -> T {
+        let engine = build();
+        let now = snapshot();
+        self.engine = Some(CpuEnginePeak {
+            constructor_peak_bytes: now.peak_live_bytes.saturating_sub(self.base_live_bytes),
+            constructor_retained_bytes: now.live_bytes.saturating_sub(self.base_live_bytes),
+            after_constructor_peak_bytes: 0,
+        });
+        reset_window();
+        engine
+    }
+
+    /// Closes the window: raw peak live bytes keep their pre-split meaning, and the engine
+    /// split is `None` unless this window constructed one.
+    pub fn finish(&self, at: AllocSnapshot) -> (usize, Option<CpuEnginePeak>) {
+        let after = at.peak_live_bytes.saturating_sub(self.base_live_bytes);
+        match self.engine {
+            Some(engine) => {
+                let engine = CpuEnginePeak {
+                    after_constructor_peak_bytes: after,
+                    ..engine
+                };
+                (engine.constructor_peak_bytes.max(after), Some(engine))
+            }
+            None => (after, None),
+        }
+    }
+}
+
+/// Wraps `CpuEngine::serial()` alone: the engine a unified plan is handed allocates a fixed
+/// footprint, and every byte the plan, the provider, or the run adds on top stays counted.
+#[cfg(measured_tenferro)]
+pub fn capture_empty_cpu_engine(window: Option<&mut PeakWindow>) -> tenferro_cpu::CpuEngine {
+    match window {
+        Some(window) => window.capture_engine(tenferro_cpu::CpuEngine::serial),
+        None => tenferro_cpu::CpuEngine::serial(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,7 +17,7 @@ use pencil_fft::{
 };
 
 use crate::alloc_counter;
-use crate::{BenchScalar, CellOutcome, GateMetrics, Mode, ShapeSpec};
+use crate::{BenchScalar, CellOutcome, CpuEnginePeakWindows, GateMetrics, Mode, ShapeSpec};
 
 pub fn fftw_available() -> bool {
     LocalC2cPlan::<f32>::new_fftw(4, PlanOptions::default()).is_ok()
@@ -86,8 +86,8 @@ fn measure_local<P>(
 ) -> Result<CellOutcome, String> {
     measure_local_impl(
         (mode, true),
-        build_fwd,
-        build_inv,
+        |_| build_fwd(),
+        |_| build_inv(),
         step_fwd,
         verify_fwd,
         step_inv,
@@ -103,8 +103,8 @@ fn is_t0_library_rev() -> bool {
 
 fn measure_local_nd<P>(
     mode: Mode,
-    build_fwd: impl Fn() -> Result<P, String>,
-    build_inv: impl Fn() -> Result<P, String>,
+    build_fwd: impl Fn(Option<&mut alloc_counter::PeakWindow>) -> Result<P, String>,
+    build_inv: impl Fn(Option<&mut alloc_counter::PeakWindow>) -> Result<P, String>,
     step_fwd: impl FnMut(&mut P) -> Result<(), String>,
     verify_fwd: impl FnOnce(&P) -> Result<(), String>,
     step_inv: impl FnMut(&mut P) -> Result<(), String>,
@@ -123,8 +123,8 @@ fn measure_local_nd<P>(
 
 fn measure_local_impl<P>(
     (mode, require_zero_steady_in_verify): (Mode, bool),
-    build_fwd: impl Fn() -> Result<P, String>,
-    build_inv: impl Fn() -> Result<P, String>,
+    build_fwd: impl Fn(Option<&mut alloc_counter::PeakWindow>) -> Result<P, String>,
+    build_inv: impl Fn(Option<&mut alloc_counter::PeakWindow>) -> Result<P, String>,
     mut step_fwd: impl FnMut(&mut P) -> Result<(), String>,
     verify_fwd: impl FnOnce(&P) -> Result<(), String>,
     mut step_inv: impl FnMut(&mut P) -> Result<(), String>,
@@ -132,9 +132,9 @@ fn measure_local_impl<P>(
 ) -> Result<CellOutcome, String> {
     match mode {
         Mode::Gates => {
-            let win1_base = alloc_counter::reset_window();
+            let mut win1 = alloc_counter::PeakWindow::start();
             let t_plan = Instant::now();
-            let mut st_fwd = build_fwd()?;
+            let mut st_fwd = build_fwd(Some(&mut win1))?;
             let plan_ms = t_plan.elapsed().as_secs_f64() * 1e3;
 
             let pre_f1 = alloc_counter::snapshot();
@@ -155,14 +155,12 @@ fn measure_local_impl<P>(
             step_inv(&mut st_fwd)?;
             let post_win1 = alloc_counter::snapshot();
 
-            let peak_win1 = post_win1
-                .peak_live_bytes
-                .saturating_sub(win1_base.live_bytes);
+            let peak_win1 = win1.finish(post_win1);
             verify_roundtrip(&st_fwd)?;
             drop(st_fwd);
 
-            let win2_base = alloc_counter::reset_window();
-            let mut st_inv = build_inv()?;
+            let mut win2 = alloc_counter::PeakWindow::start();
+            let mut st_inv = build_inv(Some(&mut win2))?;
             let pre_i1 = alloc_counter::snapshot();
             step_inv(&mut st_inv)?;
             let post_i1 = alloc_counter::snapshot();
@@ -178,9 +176,7 @@ fn measure_local_impl<P>(
             let pre_pif2 = alloc_counter::snapshot();
             step_fwd(&mut st_inv)?;
             let post_pif2 = alloc_counter::snapshot();
-            let peak_win2 = post_pif2
-                .peak_live_bytes
-                .saturating_sub(win2_base.live_bytes);
+            let peak_win2 = win2.finish(post_pif2);
             drop(st_inv);
 
             let f1 = post_f1.alloc_calls.saturating_sub(pre_f1.alloc_calls);
@@ -222,11 +218,24 @@ fn measure_local_impl<P>(
                 post_inv_fwd_steady_bytes_by_rank: Some(vec![pifb2]),
                 transport_fwd_by_rank: vec![0],
                 transport_inv_by_rank: vec![0],
-                max_rank_peak_live_bytes: peak_win1.max(peak_win2),
+                max_rank_peak_live_bytes: peak_win1.0.max(peak_win2.0),
+                cpu_engine_peak_windows: match (peak_win1.1, peak_win2.1) {
+                    (Some(a), Some(b)) => Some(CpuEnginePeakWindows {
+                        forward_first: vec![a],
+                        inverse_first: Some(vec![b]),
+                    }),
+                    (None, None) => None,
+                    _ => {
+                        return Err(
+                            "one c2c_nd_inplace window built a CpuEngine and the other did not"
+                                .to_string(),
+                        );
+                    }
+                },
             })))
         }
         Mode::Verify => {
-            let mut st = build_fwd()?;
+            let mut st = build_fwd(None)?;
             step_fwd(&mut st)?;
             verify_fwd(&st)?;
             step_inv(&mut st)?;
@@ -240,7 +249,7 @@ fn measure_local_impl<P>(
             verify_roundtrip(&st)?;
             drop(st);
 
-            let mut st_inv = build_inv()?;
+            let mut st_inv = build_inv(None)?;
             step_inv(&mut st_inv)?;
             step_fwd(&mut st_inv)?;
             let before_inv = alloc_counter::snapshot();
@@ -266,7 +275,7 @@ fn measure_local_impl<P>(
             })
         }
         Mode::Run { prime_ms, reps } => {
-            let mut st = build_fwd()?;
+            let mut st = build_fwd(None)?;
             let prime_dur = Duration::from_millis(prime_ms);
             let prime_start = Instant::now();
             loop {
@@ -815,7 +824,7 @@ fn eval_c2c_nd_inplace<R: BenchScalar + FftReal + NdC2cScalar>(
     let shape = [dims[0], dims[1], dims[2], batch];
     let total: usize = shape.iter().product();
     let vol = dims[0] * dims[1] * dims[2];
-    let build = || R::nd_build(shape, total);
+    let build = |window: Option<&mut alloc_counter::PeakWindow>| R::nd_build(shape, total, window);
 
     measure_local_nd(
         mode,
@@ -838,9 +847,16 @@ fn eval_c2c_nd_inplace<R: BenchScalar + FftReal + NdC2cScalar>(
 
 /// Plan state for one measured `c2c_nd_inplace` arm: identical shape, buffer, normalization,
 /// and reused-across-calls lifetime, so the two arms differ only in the FFT provider.
+///
+/// `window` is the gate window that hands the plan its empty engine, so the candidate arm can
+/// price that engine separately from everything the plan adds on top of it.
 pub(crate) trait NdC2cScalar: Sized {
     type State;
-    fn nd_build(shape: [usize; 4], total: usize) -> Result<Self::State, String>;
+    fn nd_build(
+        shape: [usize; 4],
+        total: usize,
+        window: Option<&mut alloc_counter::PeakWindow>,
+    ) -> Result<Self::State, String>;
     fn nd_buf(state: &Self::State) -> &[Complex<Self>];
     fn nd_forward(state: &mut Self::State) -> Result<(), String>;
     fn nd_inverse(state: &mut Self::State) -> Result<(), String>;
@@ -851,7 +867,11 @@ pub(crate) trait NdC2cScalar: Sized {
 impl<R: BenchScalar + FftReal> NdC2cScalar for R {
     type State = T0NdState<R>;
 
-    fn nd_build(shape: [usize; 4], total: usize) -> Result<Self::State, String> {
+    fn nd_build(
+        shape: [usize; 4],
+        total: usize,
+        _window: Option<&mut alloc_counter::PeakWindow>,
+    ) -> Result<Self::State, String> {
         let plan =
             LocalC2cNdPlan::<R>::new_col_major(&shape, &[0, 1, 2]).map_err(|e| e.to_string())?;
         let buf = (0..total).map(R::sample_complex).collect();
@@ -893,9 +913,13 @@ where
 {
     type State = TenferroNdState<R>;
 
-    fn nd_build(shape: [usize; 4], total: usize) -> Result<Self::State, String> {
+    fn nd_build(
+        shape: [usize; 4],
+        total: usize,
+        window: Option<&mut alloc_counter::PeakWindow>,
+    ) -> Result<Self::State, String> {
         let mut state = TenferroNdState {
-            engine: tenferro_cpu::CpuEngine::serial(),
+            engine: alloc_counter::capture_empty_cpu_engine(window),
             fft: tenferro_fft::FftExecutor::default(),
             // `Backward` is the declared `LocalC2cNdPlan` normalization: unnormalized
             // forward, inverse divided by the transformed volume.
@@ -1086,7 +1110,7 @@ mod tests {
         let dims = [32_usize, 32, 32];
         let shape = [dims[0], dims[1], dims[2], 1];
         let total: usize = shape.iter().product();
-        let mut st = f32::nd_build(shape, total).unwrap();
+        let mut st = f32::nd_build(shape, total, None).unwrap();
         f32::nd_forward(&mut st).unwrap();
         let buf = f32::nd_buf(&st);
         assert!(check_local_3d_fourier_mode::<f32>(dims, buf).is_ok());
