@@ -126,6 +126,22 @@ def _close_private_cas_dir(
                 pass
 
 
+def _replace_active_t0_block(text: str, active: dict) -> str:
+    """Replace only the top-level `active_t0_baselines` block, so the file's comments survive."""
+    block = yaml.safe_dump({"active_t0_baselines": active}, sort_keys=False)
+    lines = text.splitlines(keepends=True)
+    start = next((i for i, ln in enumerate(lines) if ln.startswith("active_t0_baselines:")), None)
+    if start is None:
+        return text + ("" if text.endswith("\n") or not text else "\n") + block
+    end = start + 1
+    # The block runs to the next column-0 line (key or comment); trailing blank lines stay.
+    while end < len(lines) and (not lines[end].strip() or lines[end][0] in " \t"):
+        end += 1
+    while end > start + 1 and not lines[end - 1].strip():
+        end -= 1
+    return "".join(lines[:start]) + block + "".join(lines[end:])
+
+
 def load_checker(root: pathlib.Path):
     spec = importlib.util.spec_from_file_location(
         "check_t0_gates", root / "scripts" / "check_t0_gates.py"
@@ -477,7 +493,15 @@ def main(argv: list[str] | None = None) -> int:
         prof_map[suite_id] = {"run": t0_dir.name, "evidence_sha256": ev_sha}
         active[profile] = prof_map
         cfg["active_t0_baselines"] = active
-        rendered_gates = yaml.safe_dump(cfg, sort_keys=False).encode("utf-8")
+        rendered_gates = _replace_active_t0_block(
+            initial_gates_bytes.decode("utf-8"), active
+        ).encode("utf-8")
+        if yaml.safe_load(rendered_gates) != cfg:
+            print(
+                f"ERROR: rewriting active_t0_baselines in {gates_yaml} would change other settings; refusing to pin",
+                file=sys.stderr,
+            )
+            return 1
 
         tmp_name = "gates.tmp"
         bak_name = "gates.bak"

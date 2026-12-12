@@ -6,7 +6,7 @@ Published reports live in [`result/INDEX.md`](result/INDEX.md) and [`result/HIST
 
 ## Suites
 
-- `pencil-local` (`benchmarks/suites/pencil-local.yaml`) measures single-process `f32` and `f64` transforms across `rustfft` and runtime-loaded `fftw` for 1D C2C, R2C, C2R, DCT/DST I through IV, and DHT at lengths `1`, `63`, `64`, and `256` with batch `64` (batch `4096` for the length-`1` DHT, whose batch-`64` samples are too short to time), plus 3D column-major in-place C2C and `LocalTransposePlan` on `32x32x32` and `64x64x64`.
+- `pencil-local` (`benchmarks/suites/pencil-local.yaml`) measures single-process `f32` and `f64` transforms across `rustfft` and runtime-loaded `fftw` for 1D C2C, R2C, C2R, DCT/DST I through IV, and DHT at lengths `63`, `64`, and `256`, and for 1D C2C, R2C, C2R, DCT-II, DST-II, and DHT at length `1`, all with batch `64` (batch `4096` for the length-`1` DHT, whose batch-`64` samples are too short to time), plus 3D column-major in-place C2C and `LocalTransposePlan` on `32x32x32` and `64x64x64`.
 - `pencil-distributed` (`benchmarks/suites/pencil-distributed.yaml`) measures `1`, `4`, and `6` MPI ranks at one thread per rank across `f32` and `f64`, `rustfft` and `fftw`, out-of-place and same-type in-place execution, and both `Alltoallv` and `PointToPoint` transports. Regimes cover `32x32x32` and `64x64x64` C2C, R2C, standalone C2R, DCT-II, DHT, mixed C2C+R2R, and mixed R2C+R2R, plus real reduction length `1` (`1x24x24`) and logical rank `9` (`12x12x12` with `6` extra axes).
 
 ## Prerequisites
