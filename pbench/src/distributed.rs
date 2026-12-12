@@ -12,17 +12,21 @@ use pencil_array::{
     AllToAllvTransposePlan, ExtraShape, LocalTransposePlan, ManyPencilArray, MpiTopology, Pencil,
     PencilArray, PencilArrayView, PointToPointTransposePlan, TransposeWorkspace,
 };
+#[cfg(not(measured_e2))]
 use pencil_fft::{
     AxisR2rKind, AxisSelection, AxisTransform, C2cInPlaceArray, C2cInPlaceWorkspace,
-    C2cOutOfPlaceWorkspace, C2cPlan, C2rPlan, C2rWorkspace, DhtPlan, DistributedLayout, FftReal,
+    C2cOutOfPlaceWorkspace, C2cPlan, C2rPlan, C2rWorkspace, DhtPlan, DistributedLayout,
     MixedC2cInPlaceArray, MixedC2cInPlaceWorkspace, MixedC2cPlan, MixedC2cWorkspace, MixedR2cPlan,
     MixedR2cWorkspace, PlanOptions, R2cPlan, R2cWorkspace, R2rInPlaceArray, R2rInPlaceWorkspace,
-    R2rKind, R2rPlan, R2rScalar, R2rWorkspace, StageGeometry, TransposeMethod,
+    R2rKind, R2rPlan, R2rScalar, R2rWorkspace, StageGeometry,
 };
+use pencil_fft::{FftReal, TransposeMethod};
 
 use crate::alloc_counter;
 use crate::{BenchScalar, CellOutcome, CpuEnginePeakWindows, GateMetrics, Mode, ShapeSpec};
 
+#[cfg(measured_e2)]
+mod route;
 #[cfg(measured_tenferro)]
 mod unified;
 
@@ -149,6 +153,7 @@ fn push_non_identity_edge(
     }
 }
 
+#[cfg(not(measured_e2))]
 fn build_uniform_edges(
     input: &Arc<Pencil<3, 2>>,
     stages: &[StageGeometry<3, 2>],
@@ -166,6 +171,7 @@ fn build_uniform_edges(
     edges
 }
 
+#[cfg(not(measured_e2))]
 fn build_r2c_edges(
     input: &Arc<Pencil<3, 2>>,
     stages: &[StageGeometry<3, 2>],
@@ -185,6 +191,7 @@ fn build_r2c_edges(
     edges
 }
 
+#[cfg(not(measured_e2))]
 fn build_c2r_edges(
     input: &Arc<Pencil<3, 2>>,
     stages: &[StageGeometry<3, 2>],
@@ -346,6 +353,7 @@ where
     Ok(gather_ranks_u64(world, (r_allocs + c_allocs) as u64))
 }
 
+#[cfg(not(measured_e2))]
 fn measure_route_transport_allocs<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -423,16 +431,29 @@ where
             scalar,
         )
     };
-    let inv_edges: Vec<TypedEdge> = fwd_edges
+    measure_typed_route_by_rank::<R>(world, &fwd_edges, extra, method)
+}
+
+fn measure_typed_route_by_rank<R>(
+    world: &SimpleCommunicator,
+    fwd_edges: &[TypedEdge],
+    extra: &ExtraShape,
+    method: TransposeMethod,
+) -> Result<(Vec<usize>, Vec<usize>), String>
+where
+    R: BenchScalar + Equivalence,
+    Complex<R>: Equivalence,
+{
+    let inv_edges: Vec<_> = fwd_edges
         .iter()
         .rev()
-        .map(|e| TypedEdge {
-            from: Arc::clone(&e.to),
-            to: Arc::clone(&e.from),
-            scalar: e.scalar,
+        .map(|edge| TypedEdge {
+            from: Arc::clone(&edge.to),
+            to: Arc::clone(&edge.from),
+            scalar: edge.scalar,
         })
         .collect();
-    let tfwd = measure_typed_edges_by_rank::<R>(world, &fwd_edges, extra, method)?;
+    let tfwd = measure_typed_edges_by_rank::<R>(world, fwd_edges, extra, method)?;
     let tinv = measure_typed_edges_by_rank::<R>(world, &inv_edges, extra, method)?;
     Ok((tfwd, tinv))
 }
@@ -470,6 +491,7 @@ fn cell_method(family: &str) -> TransposeMethod {
 /// transport edges come from. A cell that runs on the unified engine passes `false`: its
 /// payload types and layouts are the same, and building a legacy native plan beside a
 /// unified native plan in one process is what `E0`/`E1` forbid.
+#[cfg(not(measured_e2))]
 fn with_transport_allocs<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -498,6 +520,7 @@ where
     Ok(outcome)
 }
 
+#[cfg(not(measured_e2))]
 fn run_legacy_distributed_cell<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -593,8 +616,6 @@ where
     run_legacy_distributed_cell::<R>(world, topology, spec)
 }
 
-/// Candidate build: the CPU FFT cells claimed by the unified engine run on `MpiFftPlan`,
-/// the rest keeps the legacy dispatch.
 #[cfg(measured_tenferro)]
 pub fn run_distributed_cell<R>(
     world: &SimpleCommunicator,
@@ -602,16 +623,34 @@ pub fn run_distributed_cell<R>(
     spec: DistCellSpec<'_>,
 ) -> Result<CellOutcome, String>
 where
-    R: BenchScalar + FftReal + R2rScalar<Real = R> + Equivalence + tenferro_tensor::TensorScalar,
+    R: BenchScalar + FftReal + Equivalence + tenferro_tensor::TensorScalar,
     Complex<R>: Equivalence + tenferro_tensor::TensorScalar,
 {
     match unified::run_matched::<R>(world, topology, spec)? {
-        // A unified cell's transport calibration uses the CPU layout helper, never the
-        // legacy `with_fftw` plan, so one process holds no legacy native plan beside it.
+        #[cfg(not(measured_e2))]
         Some(outcome) => with_transport_allocs::<R>(world, topology, spec, false, outcome),
+        #[cfg(not(measured_e2))]
         None => run_legacy_distributed_cell::<R>(world, topology, spec),
+        #[cfg(measured_e2)]
+        Some(outcome) => Ok(outcome),
+        #[cfg(measured_e2)]
+        None if MIXED_RETIRED.contains(&spec.family) => Ok(CellOutcome::Skipped(
+            "no unified mixed FFT plan exists in E2".into(),
+        )),
+        #[cfg(measured_e2)]
+        None => Err(format!("unknown distributed family {:?}", spec.family)),
     }
 }
+
+#[cfg(measured_e2)]
+const MIXED_RETIRED: [&str; 6] = [
+    "dist_mixed_c2c_r2r_a2a",
+    "dist_mixed_c2c_r2r_p2p",
+    "dist_mixed_c2c_r2r_inplace_a2a",
+    "dist_mixed_c2c_r2r_inplace_p2p",
+    "dist_mixed_r2c_r2r_a2a",
+    "dist_mixed_r2c_r2r_p2p",
+];
 
 /// Whether this build can run the `fftw` row, agreed by the caller across ranks.
 ///
@@ -638,8 +677,8 @@ pub fn fftw_available() -> bool {
 ///
 /// `pbench-launch` runs those two routes in separate MPI child processes instead, so this
 /// only fires on a hand-written `mpiexec pbench` invocation, and it fires before anything
-/// loads the provider.
-#[cfg(measured_tenferro)]
+/// loads the provider. `E2` keeps no legacy native family, so it has nothing to split.
+#[cfg(all(measured_tenferro, not(measured_e2)))]
 pub fn reject_mixed_native_split(families: &[String], rows: &[String]) -> Result<(), String> {
     if !rows.iter().any(|row| row == "fftw") {
         return Ok(());
@@ -658,7 +697,7 @@ pub fn reject_mixed_native_split(families: &[String], rows: &[String]) -> Result
 }
 
 /// The families `pbench-launch` keeps on the legacy native route.
-#[cfg(measured_tenferro)]
+#[cfg(all(measured_tenferro, not(measured_e2)))]
 fn legacy_native_family(family: &str) -> bool {
     family.starts_with("dist_mixed_")
 }
@@ -1223,6 +1262,7 @@ fn seed_real_slice<R: BenchScalar>(rank: usize, slice: &mut [R]) {
     }
 }
 
+#[cfg(not(measured_e2))]
 fn eval_dist_c2c_oop<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -1310,6 +1350,7 @@ where
     )
 }
 
+#[cfg(not(measured_e2))]
 fn eval_dist_c2c_inplace<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -1533,6 +1574,7 @@ fn check_analytic_3d_hermitian_spec<R: BenchScalar>(
     Ok(())
 }
 
+#[cfg(not(measured_e2))]
 fn eval_dist_r2c_oop<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -1621,6 +1663,7 @@ where
     )
 }
 
+#[cfg(not(measured_e2))]
 fn eval_dist_c2r_oop<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -1708,6 +1751,7 @@ where
     )
 }
 
+#[cfg(not(measured_e2))]
 fn eval_dist_r2r_oop<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -1798,6 +1842,7 @@ where
     )
 }
 
+#[cfg(not(measured_e2))]
 fn eval_dist_r2r_inplace<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -1879,6 +1924,7 @@ where
     )
 }
 
+#[cfg(not(measured_e2))]
 fn eval_dist_dht_oop<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -1967,6 +2013,7 @@ where
     )
 }
 
+#[cfg(not(measured_e2))]
 fn eval_dist_dht_inplace<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -2046,6 +2093,7 @@ where
     )
 }
 
+#[cfg(not(measured_e2))]
 fn eval_dist_mixed_c2c_oop<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -2140,6 +2188,7 @@ where
     )
 }
 
+#[cfg(not(measured_e2))]
 fn eval_dist_mixed_c2c_inplace<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -2226,6 +2275,7 @@ where
     )
 }
 
+#[cfg(not(measured_e2))]
 fn seed_analytic_mixed_r2c_hermitian<R: BenchScalar>(
     arr: &mut PencilArray<Complex<R>, 3, 2>,
     real_dims: [usize; 3],
@@ -2254,6 +2304,7 @@ fn seed_analytic_mixed_r2c_hermitian<R: BenchScalar>(
     }
 }
 
+#[cfg(not(measured_e2))]
 fn eval_dist_mixed_r2c_oop<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,

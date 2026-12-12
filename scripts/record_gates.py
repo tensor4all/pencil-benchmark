@@ -1656,6 +1656,8 @@ def query_binary_identity(
         "fftw_f32_version": fftw_f32,
         "fftw_f32_sha256": fftw_f32_sha,
     }
+    if "build.measured_api" in kv:
+        result["build_measured_api"] = kv["build.measured_api"]
     if t0_base_run is not None or t0_base_sha is not None:
         if not t0_base_run or not t0_base_sha or not re.fullmatch(r"[0-9a-f]{64}", t0_base_sha):
             sys.exit(
@@ -2411,6 +2413,8 @@ def _run_record_gates_with_snapshot(
             "fftw.f32_version": str(ident["fftw_f32_version"]),
             "fftw.f32_sha256": str(ident["fftw_f32_sha256"]),
         }
+        if "build_measured_api" in ident or "build.measured_api" in binfo_kv:
+            expected_binfo["build.measured_api"] = ident.get("build_measured_api")
         for k, want_v in expected_binfo.items():
             if binfo_kv.get(k) != want_v:
                 sys.exit(

@@ -31,6 +31,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 import yaml
 from campaign_toolkit import descriptor, jsonschema_lite, timing_evidence
@@ -2049,6 +2050,9 @@ def load_and_verify_gates_file(
         "fftw.f32_version": f32_ver,
         "fftw.f32_sha256": f32_sha,
     }
+    is_e2 = binfo_kv.get("build.measured_api") == "tenferro-e2"
+    if is_e2 or "build_measured_api" in payload:
+        expected_binfo["build.measured_api"] = payload.get("build_measured_api")
     for k, want_v in expected_binfo.items():
         if binfo_kv.get(k) != want_v:
             raise ValueError(
@@ -2203,6 +2207,11 @@ def load_and_verify_gates_file(
         ) from exc
     if hashlib.sha256(archived_lock_bytes).hexdigest() != lock_sha:
         raise ValueError(f"{label}: archived Cargo.lock.resolved SHA-256 mismatch")
+    if is_e2:
+        packages = tomllib.loads(archived_lock_bytes.decode())["package"]
+        names = {pkg["name"] for pkg in packages}
+        if is_t0_commit or "pencil-fftw" in names or not {"tenferro-cpu", "tenferro-fft", "tenferro-tensor"} <= names:
+            raise ValueError(f"{label}: tenferro-e2 does not match the measured revision and resolved lock")
     if out_evidence_blobs is not None:
         out_evidence_blobs["pbench-launch"] = archived_launcher_bytes
         out_evidence_blobs["Cargo.lock.resolved"] = archived_lock_bytes
@@ -2229,6 +2238,7 @@ def load_and_verify_gates_file(
             cell_key,
             metrics,
             is_t0_commit=is_t0_commit,
+            is_e2=is_e2,
             inplace_require_indep_families=inplace_require_indep_families,
         )
     return payload, cells
@@ -2240,6 +2250,7 @@ def validate_gate_cell_structure(
     metrics: object,
     *,
     is_t0_commit: bool = True,
+    is_e2: bool = False,
     inplace_require_indep_families: set[str] | None = None,
 ) -> None:
     if not isinstance(metrics, dict):
@@ -2290,6 +2301,7 @@ def validate_gate_cell_structure(
         family,
         is_local,
         is_t0_commit=is_t0_commit,
+        is_e2=is_e2,
         raw_peak_bytes=peak_live_b,
     )
     for mf in ("plan_ms", "first_exec_ms"):
@@ -2670,8 +2682,8 @@ def parse_rank_vec(cell_key: str, field: str, raw: object, expected_ranks: int) 
 
 # The declared exact family set whose measured plan builds a fresh empty `CpuEngine` inside
 # its gate window (`#235` E0): local `c2c_nd_inplace` and the unified C2C/R2C/C2R CPU and
-# native candidates. No other family may declare `cpu_engine_peak_windows`.
-CPU_ENGINE_PEAK_FAMILIES = frozenset(
+# native candidates.
+E0_ENGINE_PEAK_FAMILIES = frozenset(
     {
         "c2c_nd_inplace",
         "dist_c2c_a2a",
@@ -2688,6 +2700,13 @@ CPU_ENGINE_PEAK_FAMILIES = frozenset(
         "dist_c2r_p2p",
     }
 )
+
+E2_ENGINE_PEAK_FAMILIES = E0_ENGINE_PEAK_FAMILIES | {
+    "c2c_1d", "r2c_1d", "c2r_1d", "dht_1d",
+    *(f"r2r_{kind}{n}" for kind in ("dct", "dst") for n in range(1, 5)),
+    *(f"dist_{kind}_{method}" for kind in ("r2r_dct2", "r2r_inplace", "dht", "dht_inplace")
+      for method in ("a2a", "p2p")),
+}
 
 CPU_ENGINE_PEAK_FIELDS = (
     "constructor_peak_bytes",
@@ -2709,23 +2728,27 @@ def parse_cpu_engine_peak_windows(
     *,
     is_t0_commit: bool,
     raw_peak_bytes: int,
+    is_e2: bool = False,
 ) -> list[list[dict[str, int]]] | None:
-    """Validate the empty-`CpuEngine` peak split of one gate cell (`#235` E0).
+    """Validate the empty-`CpuEngine` peak split of one gate cell.
 
     Returns the windows in measurement order (`forward_first`, then `inverse_first` when the
     cell measures two independent windows), or `None` when the cell declares none.
     """
+    families = E2_ENGINE_PEAK_FAMILIES if is_e2 else E0_ENGINE_PEAK_FAMILIES
     if raw is None:
+        if is_e2 and family in families:
+            raise ValueError(f"{cell_key}: missing E2 cpu_engine_peak_windows")
         return None
     if is_t0_commit:
         raise ValueError(
             f"{cell_key}: T0 cells must not declare cpu_engine_peak_windows; the split is a "
             "post-T0 candidate diagnostic, never a baseline adjustment"
         )
-    if family not in CPU_ENGINE_PEAK_FAMILIES:
+    if family not in families:
         raise ValueError(
             f"{cell_key}: family {family!r} is not in the declared cpu_engine_peak_windows "
-            f"family set {sorted(CPU_ENGINE_PEAK_FAMILIES)}"
+            f"family set {sorted(families)}"
         )
     expected_windows = 1 if (not is_local and "_inplace_" in family) else 2
     if not isinstance(raw, dict) or set(raw) != {"forward_first", "inverse_first"}:
@@ -2736,7 +2759,7 @@ def parse_cpu_engine_peak_windows(
     windows: list[list[dict[str, int]]] = []
     legacy_fields = set(CPU_ENGINE_PEAK_FIELDS)
     current_fields = legacy_fields | set(FFT_READY_PEAK_FIELDS)
-    schema = None
+    schema = current_fields if is_e2 else None
     native = cell_key.rsplit("/", 2)[-2] == "fftw"
     for name in ("forward_first", "inverse_first"):
         entries = raw[name]
@@ -2890,7 +2913,7 @@ def e0_fft_calibrated_peaks(
     if data.get("harness_measurement_sha256") != actual_harness:
         raise ValueError("E0 FFT calibration has different measurement sources")
     cells = data.get("cells")
-    expected = {k for k in cand_gates if k.split("/")[1] in CPU_ENGINE_PEAK_FAMILIES}
+    expected = {k for k in cand_gates if k.split("/")[1] in E0_ENGINE_PEAK_FAMILIES}
     if not isinstance(cells, dict) or not expected or cells.keys() != expected or not expected <= base_gates.keys():
         raise ValueError("E0 FFT memory calibration has a different spectral cell grid")
     peaks = {}
@@ -2981,6 +3004,7 @@ def check_intrinsic_allocations(
     thresh: dict,
     *,
     is_t0_commit: bool,
+    is_e2: bool = False,
     inplace_require_indep_families: set[str] | None = None,
     required_nd_groups: set[tuple[str, ...]] | None = None,
     multi_shape_dist_groups: set[tuple[str, ...]] | None = None,
@@ -3049,6 +3073,7 @@ def check_intrinsic_allocations(
                 family,
                 is_local,
                 is_t0_commit=is_t0_commit,
+                is_e2=is_e2,
                 raw_peak_bytes=peak_b,
             )
             peak_effective = peak_b
@@ -3846,6 +3871,7 @@ def _evaluate_impl(
             cand_gates,
             thresh,
             is_t0_commit=cand_is_t0,
+            is_e2=cand_gmeta.get("build_measured_api") == "tenferro-e2",
             inplace_require_indep_families=cand_inplace_req_indep,
             required_nd_groups=req_nd,
             multi_shape_dist_groups=cand_multi_dist,

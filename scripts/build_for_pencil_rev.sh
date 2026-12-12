@@ -74,13 +74,12 @@ cp "$PROJECT_DIR/pbench/build.rs" "$ws_dir/pbench/build.rs"
 cp -R "$PROJECT_DIR/pbench/src" "$ws_dir/pbench/src"
 cp "$PENCIL_DIR/Cargo.lock" "$ws_dir/Cargo.lock"
 
-# Candidate arm only: take the three tenferro crates as direct dependencies of the staged pbench
-# manifest, at the source and revision the measured checkout itself declares.
 measured_api="$(python3 - "$PENCIL_DIR" "$ws_dir/pbench/Cargo.toml" <<'PY'
 import json, pathlib, re, sys, tomllib
 
 pdir = pathlib.Path(sys.argv[1]).resolve()
 manifest = pathlib.Path(sys.argv[2])
+
 CRATES = ("tenferro-fft", "tenferro-cpu", "tenferro-tensor")
 fft_toml = pdir / "crates" / "pencil-fft" / "Cargo.toml"
 declared = tomllib.loads(fft_toml.read_text(encoding="utf-8")).get("dependencies") or {}
@@ -111,19 +110,27 @@ for name in CRATES:
 if len(sources) != 1:
     sys.exit(f"ERROR: {fft_toml} tenferro declarations disagree on source/rev: {sorted(sources)!r}")
 git, rev = sources.pop()
-original = manifest.read_text(encoding="utf-8")
+
+legacy = "pencil-fftw" in declared
+packages = tomllib.loads((pdir / "Cargo.lock").read_text(encoding="utf-8"))["package"]
+if (legacy != (pdir / "crates/pencil-fftw/Cargo.toml").is_file()
+        or legacy != any(pkg["name"] == "pencil-fftw" for pkg in packages)):
+    sys.exit(f"ERROR: {pdir} pencil-fftw dependency, crate and Cargo.lock disagree")
+
+staged_text = manifest.read_text(encoding="utf-8")
+expected = tomllib.loads(staged_text)
+if not legacy:
+    del expected["dependencies"]["pencil-fftw"]
+    staged_text = re.sub(r"^pencil-fftw\s*=.*$", "", staged_text, flags=re.MULTILINE)
 appended = "".join(
     f'{name} = {{ git = {json.dumps(git)}, rev = "{rev}", default-features = false }}\n' for name in CRATES
 )
-manifest.write_text(original.rstrip("\n") + "\n" + appended, encoding="utf-8")
-before = tomllib.loads(original)["dependencies"]
-after = tomllib.loads(manifest.read_text(encoding="utf-8"))["dependencies"]
-if set(after) - set(before) != set(CRATES) or set(before) - set(after):
-    sys.exit(f"ERROR: staged {manifest} did not gain exactly {list(CRATES)} as direct dependencies")
+manifest.write_text(staged_text.rstrip("\n") + "\n" + appended, encoding="utf-8")
 for name in CRATES:
-    if after[name] != {"git": git, "rev": rev, "default-features": False}:
-        sys.exit(f"ERROR: staged {manifest} rendered {name} = {after[name]!r}")
-print("tenferro")
+    expected["dependencies"][name] = {"git": git, "rev": rev, "default-features": False}
+if tomllib.loads(manifest.read_text(encoding="utf-8")) != expected:
+    sys.exit(f"ERROR: staged {manifest} does not match the measured dependencies")
+print("tenferro" if legacy else "tenferro-e2")
 PY
 )"
 
@@ -406,6 +413,11 @@ for reg_k, crates_m in sorted(patch_doc.items()):
         norm_crates[c_k] = _norm_pencil_paths(c_copy)  # type: ignore[assignment]
     norm_patch[reg_k] = norm_crates
 
+pencil_patches = norm_patch["https://github.com/tensor4all/pencil-rs"]
+generated_fftw_path = {"path": "$PENCIL_DIR/crates/pencil-fftw"}
+if pencil_patches.get("pencil-fftw") == generated_fftw_path:
+    del pencil_patches["pencil-fftw"]
+
 hashed_build_env = {
     k: v for k, v in sorted(clean_env.items()) if k not in runtime_passthrough_keys
 }
@@ -448,10 +460,11 @@ env -i "${CLEAN_ENV_ARGS[@]}" \
 env -i "${CLEAN_ENV_ARGS[@]}" CARGO_TARGET_DIR="$target" \
     cargo metadata --manifest-path "$ws_dir/Cargo.toml" --locked \
     ${feature_flag[@]+"${feature_flag[@]}"} --format-version 1 "${PATCH_ARGS[@]}" > "$meta_file"
-python3 - "$PENCIL_DIR" "$meta_file" "$ws_dir/Cargo.lock" <<'PY'
+python3 - "$PENCIL_DIR" "$meta_file" "$ws_dir/Cargo.lock" "$measured_api" <<'PY'
 import json, pathlib, sys, tomllib
 expected = pathlib.Path(sys.argv[1]).resolve()
 meta = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+api = sys.argv[4]
 required_ws = ["pencil-array", "pencil-fft"]
 if (expected / "crates" / "pencil-fftw" / "Cargo.toml").is_file():
     required_ws.append("pencil-fftw")
@@ -476,6 +489,8 @@ def package_identities(lock_path: pathlib.Path) -> dict[str, set[tuple[str, str 
 pencil_lock = expected / "Cargo.lock"
 want = package_identities(pencil_lock)
 got = package_identities(pathlib.Path(sys.argv[3]))
+if api == "tenferro-e2" and ("pencil-fftw" in got or "pencil-fftw" in seen_ws):
+    sys.exit("ERROR: E2 resolved the retired pencil-fftw crate")
 for crate in (*required_ws, "rsmpi-rt", "num-complex"):
     if crate not in want or crate not in got:
         sys.exit(f"ERROR: required crate {crate} missing in lockfile comparison ({pencil_lock})")
@@ -575,6 +590,7 @@ set -euo pipefail
 HERE="\$(cd "\$(dirname "\$0")" && pwd)"
 EXPECTED_ELF_SHA="$elf_sha"
 EXPECTED_LOCK_SHA="$lock_sha"
+EXPECTED_MEASURED_API="$measured_api"
 EXPECTED_T0_RUN="$paired_t0_run"
 EXPECTED_T0_EVIDENCE_SHA="$paired_t0_sha"
 EXPECTED_T0_REG_COMMIT="$paired_t0_reg"
@@ -612,11 +628,9 @@ done
 if [[ "$regime" != dist* ]]; then
     exec "$HERE/pbench" "$@"
 fi
-# One kind of native FFT plan per process (`E0`/`E1`), so an fftw row over both the legacy
-# mixed families and the rest is two launches with one composed result. Any other run keeps
-# the single existing launch.
+# Only older checkouts have legacy mixed plans to isolate from unified FFTW.
 split=0
-if [[ ",${rows// /}," == *,fftw,* ]]; then
+if [[ "$EXPECTED_MEASURED_API" != "tenferro-e2" && ",${rows// /}," == *,fftw,* ]]; then
     legacy=0
     unified=0
     IFS=',' read -r -a family_list <<< "$families"
@@ -658,4 +672,4 @@ mv -T "$stage_dir" "$bin_dir"
         printf 'PBENCH_BUILD_NONCE=%q\n' "$PBENCH_BUILD_NONCE"
     fi
 } > "$OUT_FILE"
-echo "built pbench ($elf_sha) for pencil-rs $rev (dirty=$dirty) in $bin_dir" >&2
+echo "built pbench ($elf_sha) for pencil-rs $rev (dirty=$dirty, api=$measured_api) in $bin_dir" >&2
