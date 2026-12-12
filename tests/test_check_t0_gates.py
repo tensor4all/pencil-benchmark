@@ -3445,6 +3445,89 @@ class CheckT0GatesContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not fit the measured setup"):
             CHECKER.calibrated_fft_peak_bytes(key, [[rank]], [[[6, 26, 5]]], 100)
 
+    def test_e2_peak_accounting_requires_matching_binary_and_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            policy = setup_mini_repo(repo)
+            base = repo / "base"
+            write_declared_suite_run(repo, base, "mini-local")
+            packages = ("tenferro-fft", "tenferro-cpu", "tenferro-tensor")
+            for case in ("e2", "stale-lock", "wrong-api", "missing-window", "over-limit"):
+                with self.subTest(case=case):
+                    cand = repo / case
+                    names = (*packages, "pencil-fftw") if case == "stale-lock" else packages
+                    lock = "".join(f'[[package]]\nname = "{p}"\n' for p in names).encode()
+                    write_declared_suite_run(
+                        repo, cand, "mini-local", commit="b" * 40, elf_sha="c" * 64,
+                        lock_content=lock, paired_t0_dir=base,
+                    )
+                    path = cand / "gates.json"
+                    gates = json.loads(path.read_text())
+                    gates["build_measured_api"] = "tenferro-e2"
+                    for key, cell in gates["cells"].items():
+                        if case == "missing-window" and "/c2c_1d/" in key:
+                            continue
+                        peak = 522_000 if case == "over-limit" and "/c2c_1d/" in key else 520_000
+                        cell["max_rank_peak_live_bytes"] = peak
+                        rank = dict(constructor_peak_bytes=12_000, constructor_retained_bytes=11_696,
+                                    after_constructor_peak_bytes=peak, before_plan_ready_peak_bytes=400_000,
+                                    fftw_install_retained_bytes=336 if "/fftw/" in key else 0)
+                        cell["cpu_engine_peak_windows"] = dict(forward_first=[rank], inverse_first=[rank])
+                    path.write_text(json.dumps(gates))
+                    with (cand / "binary-info.txt").open("a") as f:
+                        api = "tenferro" if case == "wrong-api" else "tenferro-e2"
+                        f.write(f"build.measured_api={api}\n")
+                    rc, lines = CHECKER.evaluate(
+                        policy, base, cand, base / "gates.json", path, repo_root=repo,
+                    )
+                    if case == "e2":
+                        self.assertEqual(rc, 0, lines)
+                    else:
+                        self.assertEqual(rc, 1, lines)
+                        reason = {"stale-lock": "resolved lock", "wrong-api": "build.measured_api",
+                                  "missing-window": "missing E2", "over-limit": "peak live-byte regression"}
+                        self.assertIn(reason[case], "\n".join(lines))
+
+    def test_e2_engine_windows_are_required_only_for_measured_fft_plans(self) -> None:
+        rank = {
+            "constructor_peak_bytes": 20,
+            "constructor_retained_bytes": 10,
+            "after_constructor_peak_bytes": 120,
+            "before_plan_ready_peak_bytes": 90,
+            "fftw_install_retained_bytes": 4,
+        }
+
+        def parse(family, windows, *, e2=True, t0=False, peak=120):
+            local = not family.startswith("dist_")
+            regime = "local-1d" if local else "dist-3d"
+            return CHECKER.parse_cpu_engine_peak_windows(
+                f"{regime}/{family}/f32//32/32/32/1/fftw/1", windows, 1, family, local,
+                is_t0_commit=t0, is_e2=e2, raw_peak_bytes=peak,
+            )
+
+        both = {"forward_first": [rank], "inverse_first": [rank]}
+        for family in ("c2c_1d", "r2c_1d", "c2r_1d", "r2r_dct2", "r2r_dst4", "dht_1d",
+                       "dist_r2r_dct2_p2p", "dist_dht_a2a", "dist_dht_inplace_p2p"):
+            with self.subTest(family=family):
+                windows = both if "_inplace_" not in family else dict(both, inverse_first=None)
+                parsed = parse(family, windows)
+                self.assertEqual(CHECKER.cpu_engine_adjusted_peak_bytes(parsed), 110)
+                self.assertNotIn(family, CHECKER.CPU_ENGINE_PEAK_FAMILIES)
+                with self.assertRaisesRegex(ValueError, "family set"):
+                    parse(family, windows, e2=False)
+                with self.assertRaisesRegex(ValueError, "T0 cells"):
+                    parse(family, windows, t0=True)
+                with self.assertRaisesRegex(ValueError, "missing.*windows"):
+                    parse(family, None)
+                with self.assertRaisesRegex(ValueError, "recorded peak"):
+                    parse(family, windows, peak=121)
+        for family in ("local_transpose", "dist_mixed_r2c_r2r_p2p", "r2r_dct9"):
+            with self.assertRaisesRegex(ValueError, "family set"):
+                parse(family, both)
+        legacy = {k: rank[k] for k in CHECKER.CPU_ENGINE_PEAK_FIELDS}
+        with self.assertRaisesRegex(ValueError, "schema"):
+            parse("dht_1d", {"forward_first": [legacy], "inverse_first": [legacy]})
+
     def test_empty_cpu_engine_peak_split_raw_and_adjusted_scope(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = pathlib.Path(tmp)
