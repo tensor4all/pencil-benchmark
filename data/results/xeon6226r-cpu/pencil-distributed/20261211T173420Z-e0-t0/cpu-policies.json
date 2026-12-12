@@ -1,0 +1,50 @@
+{
+  "16": {
+    "cpuinfo_max_freq_khz": "2900000",
+    "governor": "schedutil",
+    "related_cpus": "16",
+    "scaling_driver": "intel_cpufreq",
+    "scaling_max_freq_khz": "2900000",
+    "scaling_min_freq_khz": "1200000"
+  },
+  "17": {
+    "cpuinfo_max_freq_khz": "2900000",
+    "governor": "schedutil",
+    "related_cpus": "17",
+    "scaling_driver": "intel_cpufreq",
+    "scaling_max_freq_khz": "2900000",
+    "scaling_min_freq_khz": "1200000"
+  },
+  "18": {
+    "cpuinfo_max_freq_khz": "2900000",
+    "governor": "schedutil",
+    "related_cpus": "18",
+    "scaling_driver": "intel_cpufreq",
+    "scaling_max_freq_khz": "2900000",
+    "scaling_min_freq_khz": "1200000"
+  },
+  "19": {
+    "cpuinfo_max_freq_khz": "2900000",
+    "governor": "schedutil",
+    "related_cpus": "19",
+    "scaling_driver": "intel_cpufreq",
+    "scaling_max_freq_khz": "2900000",
+    "scaling_min_freq_khz": "1200000"
+  },
+  "20": {
+    "cpuinfo_max_freq_khz": "2900000",
+    "governor": "schedutil",
+    "related_cpus": "20",
+    "scaling_driver": "intel_cpufreq",
+    "scaling_max_freq_khz": "2900000",
+    "scaling_min_freq_khz": "1200000"
+  },
+  "21": {
+    "cpuinfo_max_freq_khz": "2900000",
+    "governor": "schedutil",
+    "related_cpus": "21",
+    "scaling_driver": "intel_cpufreq",
+    "scaling_max_freq_khz": "2900000",
+    "scaling_min_freq_khz": "1200000"
+  }
+}
