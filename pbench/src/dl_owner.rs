@@ -91,6 +91,55 @@ pub fn sha256_of_global_symbol(symbol: &CStr) -> Option<String> {
     sha256_for_addr(resolved_global_symbol_addr(symbol)?)
 }
 
-pub fn sha256_of_resident_lib_symbol(sonames: &[&CStr], symbol: &CStr) -> Option<String> {
-    sha256_for_addr(resolved_resident_lib_symbol_addr(sonames, symbol)?)
+const FFTW_SYMBOLS: [(&[&CStr], &CStr); 2] = [
+    (
+        &[c"libfftw3.so.3", c"libfftw3.3.dylib", c"libfftw3.dylib"],
+        c"fftw_version",
+    ),
+    (
+        &[c"libfftw3f.so.3", c"libfftw3f.3.dylib", c"libfftw3f.dylib"],
+        c"fftwf_version",
+    ),
+];
+
+/// Runtime version and owner digest for f64 and f32, in that order.
+pub fn fftw_identities() -> [(String, String); 2] {
+    #[cfg(not(measured_e2))]
+    let versions = [
+        pencil_fftw::runtime_version::<f64>().ok(),
+        pencil_fftw::runtime_version::<f32>().ok(),
+    ];
+    #[cfg(measured_e2)]
+    let provider = pencil_fft::Fftw::load(
+        pencil_fft::FftwPlanning::Estimate,
+        std::num::NonZeroUsize::MIN,
+    )
+    .ok();
+
+    std::array::from_fn(|i| {
+        #[cfg(not(measured_e2))]
+        let available = versions[i].is_some();
+        #[cfg(measured_e2)]
+        let available = provider.is_some();
+        if !available {
+            return ("unavailable".into(), "unavailable".into());
+        }
+        let (sonames, symbol) = FFTW_SYMBOLS[i];
+        let addr = resolved_resident_lib_symbol_addr(sonames, symbol);
+        #[cfg(not(measured_e2))]
+        let version = versions[i].clone();
+        #[cfg(measured_e2)]
+        let version = addr.map(|ptr| {
+            // SAFETY: both FFTW version symbols are NUL-terminated char arrays.
+            // The loaded provider keeps both libraries resident during the copy.
+            unsafe { CStr::from_ptr(ptr as *const libc::c_char) }
+                .to_string_lossy()
+                .into_owned()
+        });
+        (
+            version.unwrap_or_else(|| "unknown".into()),
+            addr.and_then(sha256_for_addr)
+                .unwrap_or_else(|| "unknown".into()),
+        )
+    })
 }

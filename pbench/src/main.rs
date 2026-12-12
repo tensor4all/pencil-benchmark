@@ -27,8 +27,10 @@ use mpi::collective::{CommunicatorCollectives, Root, SystemOperation};
 use mpi::topology::{Communicator, SimpleCommunicator};
 use num_complex::Complex;
 
-/// Measured `c2c_nd_inplace` backend compiled in, as `pbench-launch info` reports it.
-pub const MEASURED_API: &str = if cfg!(measured_tenferro) {
+/// API selected from the measured checkout by the staged build.
+pub const MEASURED_API: &str = if cfg!(measured_e2) {
+    "tenferro-e2"
+} else if cfg!(measured_tenferro) {
     "tenferro"
 } else {
     "t0-local"
@@ -735,7 +737,7 @@ fn execute_suite(subcmd: &str, cli: CliArgs) -> Result<(), String> {
     let rows = rotated_rows(&cli.rows, if subcmd == "run" { cli.rotate_rows } else { 0 });
     let is_dist = cli.regime.starts_with("dist");
     // Fail closed before MPI starts and before any provider is loaded.
-    #[cfg(measured_tenferro)]
+    #[cfg(all(measured_tenferro, not(measured_e2)))]
     if is_dist {
         distributed::reject_mixed_native_split(&cli.families, &rows)?;
     }
@@ -1065,35 +1067,10 @@ fn main() -> ExitCode {
                 .unwrap_or("unknown")
                 .trim()
                 .to_string();
-            let (fftw_f64, has_f64) = match pencil_fftw::runtime_version::<f64>() {
-                Ok(v) => (v, true),
-                Err(_) => ("unavailable".to_string(), false),
-            };
-            let (fftw_f32, has_f32) = match pencil_fftw::runtime_version::<f32>() {
-                Ok(v) => (v, true),
-                Err(_) => ("unavailable".to_string(), false),
-            };
+            let [(fftw_f64, fftw_f64_sha), (fftw_f32, fftw_f32_sha)] = dl_owner::fftw_identities();
+            let fftw_ok = fftw_f64 != "unavailable" && fftw_f32 != "unavailable";
             let mpi_sha = dl_owner::sha256_of_global_symbol(c"MPI_Get_library_version")
                 .unwrap_or_else(|| "unknown".to_string());
-            let fftw_f64_sha = if has_f64 {
-                dl_owner::sha256_of_resident_lib_symbol(
-                    &[c"libfftw3.so.3", c"libfftw3.3.dylib", c"libfftw3.dylib"],
-                    c"fftw_version",
-                )
-                .unwrap_or_else(|| "unknown".to_string())
-            } else {
-                "unavailable".to_string()
-            };
-            let fftw_f32_sha = if has_f32 {
-                dl_owner::sha256_of_resident_lib_symbol(
-                    &[c"libfftw3f.so.3", c"libfftw3f.3.dylib", c"libfftw3f.dylib"],
-                    c"fftwf_version",
-                )
-                .unwrap_or_else(|| "unknown".to_string())
-            } else {
-                "unavailable".to_string()
-            };
-            let fftw_ok = has_f64 && has_f32;
             println!("vendor.name=none");
             println!("vendor.linkage=none");
             println!("fftw.available={fftw_ok}");
@@ -1165,27 +1142,20 @@ mod tests {
     #[test]
     fn runtime_symbol_addr_identifies_live_mpi_and_fftw_owners() {
         let _ = mpi::environment::library_version();
-        let has_f64 = pencil_fftw::runtime_version::<f64>().is_ok();
-        let has_f32 = pencil_fftw::runtime_version::<f32>().is_ok();
         let mpi_sha = dl_owner::sha256_of_global_symbol(c"MPI_Get_library_version");
         assert!(mpi_sha.is_some_and(|s| s.len() == 64));
-        if has_f64 {
-            assert!(
-                dl_owner::sha256_of_resident_lib_symbol(
-                    &[c"libfftw3.so.3", c"libfftw3.3.dylib", c"libfftw3.dylib"],
-                    c"fftw_version",
-                )
-                .is_some_and(|s| s.len() == 64)
-            );
-        }
-        if has_f32 {
-            assert!(
-                dl_owner::sha256_of_resident_lib_symbol(
-                    &[c"libfftw3f.so.3", c"libfftw3f.3.dylib", c"libfftw3f.dylib"],
-                    c"fftwf_version",
-                )
-                .is_some_and(|s| s.len() == 64)
-            );
+        let identities = dl_owner::fftw_identities();
+        assert_eq!(
+            identities.iter().all(|(v, _)| v != "unavailable"),
+            distributed::fftw_available()
+        );
+        for (version, digest) in identities {
+            if version == "unavailable" {
+                assert_eq!(digest, "unavailable");
+            } else {
+                assert!(version.starts_with("fftw-"));
+                assert_eq!(digest.len(), 64);
+            }
         }
         assert!(dl_owner::sha256_of_global_symbol(c"__pbench_nonexistent_sym__").is_none());
         #[cfg(target_os = "linux")]

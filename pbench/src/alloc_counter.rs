@@ -241,6 +241,26 @@ pub fn capture_empty_cpu_engine(window: Option<&mut PeakWindow>) -> tenferro_cpu
     }
 }
 
+#[cfg(measured_tenferro)]
+pub fn serial_engine(
+    use_fftw: bool,
+    mut window: Option<&mut PeakWindow>,
+) -> Result<tenferro_cpu::CpuEngine, pencil_fft::MpiFftError> {
+    let mut engine = capture_empty_cpu_engine(window.as_deref_mut());
+    if use_fftw {
+        let before = window.as_ref().map(|_| snapshot());
+        pencil_fft::Fftw::load(
+            pencil_fft::FftwPlanning::Estimate,
+            std::num::NonZeroUsize::MIN,
+        )?
+        .install(&mut engine);
+        if let Some((window, before)) = window.zip(before) {
+            window.record_fftw_install(before);
+        }
+    }
+    Ok(engine)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

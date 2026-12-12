@@ -2682,8 +2682,8 @@ def parse_rank_vec(cell_key: str, field: str, raw: object, expected_ranks: int) 
 
 # The declared exact family set whose measured plan builds a fresh empty `CpuEngine` inside
 # its gate window (`#235` E0): local `c2c_nd_inplace` and the unified C2C/R2C/C2R CPU and
-# native candidates. The E0 calibration grid must not expand with E2.
-CPU_ENGINE_PEAK_FAMILIES = frozenset(
+# native candidates.
+E0_ENGINE_PEAK_FAMILIES = frozenset(
     {
         "c2c_nd_inplace",
         "dist_c2c_a2a",
@@ -2701,7 +2701,7 @@ CPU_ENGINE_PEAK_FAMILIES = frozenset(
     }
 )
 
-E2_ENGINE_PEAK_FAMILIES = CPU_ENGINE_PEAK_FAMILIES | {
+E2_ENGINE_PEAK_FAMILIES = E0_ENGINE_PEAK_FAMILIES | {
     "c2c_1d", "r2c_1d", "c2r_1d", "dht_1d",
     *(f"r2r_{kind}{n}" for kind in ("dct", "dst") for n in range(1, 5)),
     *(f"dist_{kind}_{method}" for kind in ("r2r_dct2", "r2r_inplace", "dht", "dht_inplace")
@@ -2735,7 +2735,7 @@ def parse_cpu_engine_peak_windows(
     Returns the windows in measurement order (`forward_first`, then `inverse_first` when the
     cell measures two independent windows), or `None` when the cell declares none.
     """
-    families = E2_ENGINE_PEAK_FAMILIES if is_e2 else CPU_ENGINE_PEAK_FAMILIES
+    families = E2_ENGINE_PEAK_FAMILIES if is_e2 else E0_ENGINE_PEAK_FAMILIES
     if raw is None:
         if is_e2 and family in families:
             raise ValueError(f"{cell_key}: missing E2 cpu_engine_peak_windows")
@@ -2913,7 +2913,7 @@ def e0_fft_calibrated_peaks(
     if data.get("harness_measurement_sha256") != actual_harness:
         raise ValueError("E0 FFT calibration has different measurement sources")
     cells = data.get("cells")
-    expected = {k for k in cand_gates if k.split("/")[1] in CPU_ENGINE_PEAK_FAMILIES}
+    expected = {k for k in cand_gates if k.split("/")[1] in E0_ENGINE_PEAK_FAMILIES}
     if not isinstance(cells, dict) or not expected or cells.keys() != expected or not expected <= base_gates.keys():
         raise ValueError("E0 FFT memory calibration has a different spectral cell grid")
     peaks = {}

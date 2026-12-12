@@ -3512,7 +3512,7 @@ class CheckT0GatesContractTests(unittest.TestCase):
                 windows = both if "_inplace_" not in family else dict(both, inverse_first=None)
                 parsed = parse(family, windows)
                 self.assertEqual(CHECKER.cpu_engine_adjusted_peak_bytes(parsed), 110)
-                self.assertNotIn(family, CHECKER.CPU_ENGINE_PEAK_FAMILIES)
+                self.assertNotIn(family, CHECKER.E0_ENGINE_PEAK_FAMILIES)
                 with self.assertRaisesRegex(ValueError, "family set"):
                     parse(family, windows, e2=False)
                 with self.assertRaisesRegex(ValueError, "T0 cells"):

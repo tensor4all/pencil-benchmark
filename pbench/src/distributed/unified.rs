@@ -1,28 +1,17 @@
-//! Candidate-only `MpiFftPlan` arms of the distributed cells whose dtype and shape match
-//! an existing legacy workload.
-//!
-//! Every arm keeps the legacy cell key, seeding, oracles, and measurement harness.
-//! A cell this module does not claim stays on the legacy dispatch.
-//!
-//! The `fftw` row of a claimed spectral cell runs here too, on a plan built over an engine
-//! carrying tenferro's FFTW provider, so one candidate process never holds both a native
-//! unified plan and a legacy native plan. Two exceptions keep their own route: the
-//! real-to-real families declare the suite's documented `E2` blind spot on that row instead
-//! of reporting a fallback number, and every `dist_mixed_*` family stays legacy because no
-//! unified mixed plan exists. `pbench-launch` runs those two routes in separate MPI
-//! processes for that reason.
+//! Distributed single-family plans. E0 keeps mixed plans on the legacy route
+//! and cannot run native R2R or DHT. E2 runs all single-family cells here.
 
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use mpi::datatype::Equivalence;
 use mpi::topology::{Communicator, SimpleCommunicator};
 use num_complex::Complex;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
+#[cfg(not(measured_e2))]
+use pencil_fft::{C2cPlan, C2rPlan, DhtPlan, R2cPlan, R2rKind, R2rPlan};
 use pencil_fft::{
-    C2cPlan, C2rPlan, CpuEngine, DhtPlan, DhtnOptions, DistributedLayout, FftNorm, FftReal,
-    FftnOptions, Fftw, FftwPlanning, MpiFftError, MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions,
-    MpiFftWorkspace, R2cPlan, R2rKind, R2rPlan, R2rnOptions, TransposeMethod,
+    DhtnOptions, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftInPlaceArray, MpiFftPlan,
+    MpiFftRunOptions, MpiFftWorkspace, R2rnOptions, TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
@@ -52,49 +41,108 @@ enum Provider {
     Fftw,
 }
 
-/// The serial CPU engine the caller hands to `*_with_engine`.
-///
-/// Gate windows preserve the full peak and record engine and FFTW setup separately.
-/// The failure travels to the constructor as a `Result` so a rank that cannot load the
-/// provider fails the collective instead of quietly returning a CPU plan its peers would
-/// not agree to.
-fn engine(
-    provider: Provider,
-    mut window: Option<&mut alloc_counter::PeakWindow>,
-) -> Result<CpuEngine, MpiFftError> {
-    let mut engine = alloc_counter::capture_empty_cpu_engine(window.as_deref_mut());
-    if provider == Provider::Fftw {
-        let before = window.as_ref().map(|_| alloc_counter::snapshot());
-        Fftw::load(FftwPlanning::Estimate, NonZeroUsize::MIN)?.install(&mut engine);
-        if let Some((window, before)) = window.zip(before) {
-            window.record_fftw_install(before);
-        }
-    }
-    Ok(engine)
-}
-
-fn assert_same_route(
+fn assert_same_route<I, O>(
     label: &str,
-    got: (&Arc<Pencil<3, 2>>, &Arc<Pencil<3, 2>>, &ExtraShape),
+    plan: &MpiFftPlan<I, O, 3, 2>,
     want: (&Arc<Pencil<3, 2>>, &Arc<Pencil<3, 2>>, &ExtraShape),
 ) -> Result<(), String> {
-    for (name, g, w) in [("input", got.0, want.0), ("output", got.1, want.1)] {
+    for (name, g, w) in [
+        ("input", plan.input_pencil(), want.0),
+        ("output", plan.output_pencil(), want.1),
+    ] {
         if !g.same_layout(w.as_ref()) {
             return Err(format!(
-                "MISMATCH {label}: unified {name} pencil {:?} does not match the legacy route {:?}",
+                "MISMATCH {label}: unified {name} pencil {:?} does not match the route oracle {:?}",
                 g.global_shape(),
                 w.global_shape()
             ));
         }
     }
-    if got.2 != want.2 {
+    if plan.extra_shape() != want.2 {
         return Err(format!(
-            "MISMATCH {label}: unified extra shape {:?} does not match the legacy route {:?}",
-            got.2.dimensions(),
+            "MISMATCH {label}: unified extra shape {:?} does not match the route oracle {:?}",
+            plan.extra_shape().dimensions(),
             want.2.dimensions()
         ));
     }
     Ok(())
+}
+
+#[cfg(not(measured_e2))]
+type Endpoints = (Arc<Pencil<3, 2>>, Arc<Pencil<3, 2>>);
+
+#[cfg(not(measured_e2))]
+fn legacy_endpoints<R>(
+    claim: Claim,
+    topology: &Arc<MpiTopology<2>>,
+    dims: [usize; 3],
+    extra: &ExtraShape,
+    method: TransposeMethod,
+) -> Result<Endpoints, String>
+where
+    R: FftReal + Equivalence,
+    Complex<R>: Equivalence,
+{
+    let plan_pencils = |input: &Arc<Pencil<3, 2>>, output: &Arc<Pencil<3, 2>>| {
+        (Arc::clone(input), Arc::clone(output))
+    };
+    let (input, output) = match claim {
+        Claim::C2cOop | Claim::C2cInplace => {
+            let legacy = C2cPlan::<R, 3, 2>::from_shape_with_method(
+                Arc::clone(topology),
+                dims,
+                extra.clone(),
+                method,
+            )
+            .map_err(|e| e.to_string())?;
+            plan_pencils(legacy.input_pencil(), legacy.output_pencil())
+        }
+        Claim::R2cOop => {
+            let legacy = R2cPlan::<R, 3, 2>::from_shape_with_method(
+                Arc::clone(topology),
+                dims,
+                extra.clone(),
+                method,
+            )
+            .map_err(|e| e.to_string())?;
+            plan_pencils(legacy.input_pencil(), legacy.output_pencil())
+        }
+        Claim::C2rOop => {
+            let complex_shape = [dims[0] / 2 + 1, dims[1], dims[2]];
+            let legacy = C2rPlan::<R, 3, 2>::from_shape_with_selection_and_layout(
+                Arc::clone(topology),
+                complex_shape,
+                dims[0],
+                extra.clone(),
+                pencil_fft::AxisSelection::all(),
+                layout(method),
+            )
+            .map_err(|e| e.to_string())?;
+            plan_pencils(legacy.input_pencil(), legacy.output_pencil())
+        }
+        Claim::RealSame(RealSame::Dct2, _) => {
+            let legacy = R2rPlan::<R, 3, 2>::from_shape_with_method(
+                Arc::clone(topology),
+                dims,
+                extra.clone(),
+                [Some(R2rKind::DctII); 3],
+                method,
+            )
+            .map_err(|e| e.to_string())?;
+            plan_pencils(legacy.input_pencil(), legacy.output_pencil())
+        }
+        Claim::RealSame(RealSame::Dht, _) => {
+            let legacy = DhtPlan::<R, 3, 2>::from_shape_with_method(
+                Arc::clone(topology),
+                dims,
+                extra.clone(),
+                method,
+            )
+            .map_err(|e| e.to_string())?;
+            plan_pencils(legacy.input_pencil(), legacy.output_pencil())
+        }
+    };
+    Ok((input, output))
 }
 
 fn c2c_plan<R>(
@@ -109,7 +157,7 @@ where
     R: FftReal,
     Complex<R>: Equivalence + TensorScalar,
 {
-    let engine = engine(provider, window);
+    let engine = alloc_counter::serial_engine(provider == Provider::Fftw, window);
     let input = Pencil::new_default(Arc::clone(topology), dims).map_err(|e| e.to_string())?;
     MpiFftPlan::fftn_with_engine(
         input,
@@ -133,7 +181,7 @@ where
     R: FftReal + TensorScalar,
     Complex<R>: Equivalence + TensorScalar,
 {
-    let engine = engine(provider, window);
+    let engine = alloc_counter::serial_engine(provider == Provider::Fftw, window);
     let input = Pencil::new_default(Arc::clone(topology), dims).map_err(|e| e.to_string())?;
     // The real axis is listed last, so axis 0 is the reduction axis, as in `R2cPlan`.
     MpiFftPlan::rfftn_with_engine(
@@ -158,7 +206,7 @@ where
     R: FftReal + TensorScalar,
     Complex<R>: Equivalence + TensorScalar,
 {
-    let engine = engine(provider, window);
+    let engine = alloc_counter::serial_engine(provider == Provider::Fftw, window);
     let complex_shape = [dims[0] / 2 + 1, dims[1], dims[2]];
     let input =
         Pencil::new_default(Arc::clone(topology), complex_shape).map_err(|e| e.to_string())?;
@@ -179,7 +227,7 @@ where
 
 /// The cells this module claims, and the arm that runs each one.
 #[derive(Clone, Copy)]
-enum Claim {
+pub(super) enum Claim {
     C2cOop,
     C2cInplace,
     R2cOop,
@@ -204,8 +252,44 @@ impl Claim {
     }
 }
 
-/// Runs one claimed FFT cell on [`MpiFftPlan`] with the provider its row selects, or returns
-/// `None` when the cell stays on the legacy dispatch.
+fn check_route<R>(
+    claim: Claim,
+    label: &str,
+    topology: &Arc<MpiTopology<2>>,
+    dims: [usize; 3],
+    method: TransposeMethod,
+    provider: Provider,
+    expected: (&Arc<Pencil<3, 2>>, &Arc<Pencil<3, 2>>, &ExtraShape),
+) -> Result<(), String>
+where
+    R: FftReal + Equivalence + TensorScalar,
+    Complex<R>: Equivalence + TensorScalar,
+{
+    let extra = expected.2;
+    match claim {
+        Claim::C2cOop | Claim::C2cInplace => assert_same_route(
+            label,
+            &c2c_plan::<R>(topology, dims, extra, method, provider, None)?,
+            expected,
+        ),
+        Claim::R2cOop => assert_same_route(
+            label,
+            &r2c_plan::<R>(topology, dims, extra, method, provider, None)?,
+            expected,
+        ),
+        Claim::C2rOop => assert_same_route(
+            label,
+            &c2r_plan::<R>(topology, dims, extra, method, provider, None)?,
+            expected,
+        ),
+        Claim::RealSame(kind, _) => assert_same_route(
+            label,
+            &real_same_plan::<R>(kind, topology, dims, extra.clone(), method, provider, None)?,
+            expected,
+        ),
+    }
+}
+
 pub(super) fn run_matched<R>(
     world: &SimpleCommunicator,
     topology: &Arc<MpiTopology<2>>,
@@ -215,17 +299,18 @@ where
     R: BenchScalar + FftReal + Equivalence + TensorScalar,
     Complex<R>: Equivalence + TensorScalar,
 {
-    let Some(claim) = Claim::of(spec.family) else {
-        return Ok(None);
-    };
     let provider = match spec.row {
         "rustfft" => Provider::Cpu,
         "fftw" => Provider::Fftw,
         other => return Err(format!("unknown engine row {other:?}")),
     };
+    let Some(claim) = Claim::of(spec.family) else {
+        return Ok(None);
+    };
+    #[cfg(not(measured_e2))]
     if matches!(claim, Claim::RealSame(..)) && provider == Provider::Fftw {
-        // No unified FFTW real-to-real kernel exists yet (`E2`). A legacy FFTW number, or a
-        // CPU number under this row, would claim a kernel that did not run.
+        // `E0` has no unified FFTW real-to-real kernel. A legacy FFTW number, or a CPU
+        // number under this row, would claim a kernel that did not run.
         return Ok(Some(CellOutcome::Skipped(FFTW_REAL_SAME_SKIP.to_string())));
     }
     if provider == Provider::Fftw && !spec.fftw_ok {
@@ -237,6 +322,25 @@ where
     let extra = super::cell_extra(spec)?;
     let method = super::cell_method(spec.family);
     let mode = spec.mode;
+    #[cfg(measured_e2)]
+    let route = super::route::derive(claim, topology, dims)?;
+    #[cfg(measured_e2)]
+    let expected = (&route.input, &route.output, &extra);
+    #[cfg(not(measured_e2))]
+    let (input, output) = legacy_endpoints::<R>(claim, topology, dims, &extra, method)?;
+    #[cfg(not(measured_e2))]
+    let expected = (&input, &output, &extra);
+
+    check_route::<R>(
+        claim,
+        spec.family,
+        topology,
+        dims,
+        method,
+        provider,
+        expected,
+    )?;
+
     let outcome = match claim {
         Claim::C2cOop => c2c_oop::<R>(world, topology, dims, extra, method, provider, mode)?,
         Claim::C2cInplace => {
@@ -246,12 +350,30 @@ where
         Claim::C2rOop => c2r_oop::<R>(world, topology, dims, extra, method, provider, mode)?,
         Claim::RealSame(kind, in_place) => {
             if in_place {
-                real_same_inplace::<R>(kind, world, topology, dims, extra, method, mode)?
+                real_same_inplace::<R>(
+                    kind,
+                    world,
+                    (topology, dims),
+                    extra,
+                    method,
+                    provider,
+                    mode,
+                )?
             } else {
-                real_same_oop::<R>(kind, world, topology, dims, extra, method, mode)?
+                real_same_oop::<R>(kind, world, (topology, dims), extra, method, provider, mode)?
             }
         }
     };
+    #[cfg(measured_e2)]
+    if let CellOutcome::Gates(mut g) = outcome {
+        (g.transport_fwd_by_rank, g.transport_inv_by_rank) = super::measure_typed_route_by_rank::<R>(
+            world,
+            &route.edges,
+            &super::cell_extra(spec)?,
+            method,
+        )?;
+        return Ok(Some(CellOutcome::Gates(g)));
+    }
     Ok(Some(outcome))
 }
 
@@ -270,22 +392,6 @@ where
 {
     let rank = world.rank() as usize;
     let vol = dims[0] * dims[1] * dims[2];
-    {
-        // Route calibration sits outside every allocation and timing window.
-        let legacy = C2cPlan::<R, 3, 2>::from_shape_with_method(
-            Arc::clone(topology),
-            dims,
-            extra.clone(),
-            method,
-        )
-        .map_err(|e| e.to_string())?;
-        let unified = c2c_plan::<R>(topology, dims, &extra, method, provider, None)?;
-        assert_same_route(
-            "dist_c2c_oop",
-            (unified.input_pencil(), unified.output_pencil(), &extra),
-            (legacy.input_pencil(), legacy.output_pencil(), &extra),
-        )?;
-    }
 
     struct State<R: FftReal> {
         plan: MpiFftPlan<Complex<R>, Complex<R>, 3, 2>,
@@ -379,21 +485,6 @@ where
 {
     let rank = world.rank() as usize;
     let vol = dims[0] * dims[1] * dims[2];
-    {
-        let legacy = C2cPlan::<R, 3, 2>::from_shape_with_method(
-            Arc::clone(topology),
-            dims,
-            extra.clone(),
-            method,
-        )
-        .map_err(|e| e.to_string())?;
-        let unified = c2c_plan::<R>(topology, dims, &extra, method, provider, None)?;
-        assert_same_route(
-            "dist_c2c_inplace",
-            (unified.input_pencil(), unified.output_pencil(), &extra),
-            (legacy.input_pencil(), legacy.output_pencil(), &extra),
-        )?;
-    }
 
     struct State<R: FftReal> {
         plan: MpiFftPlan<Complex<R>, Complex<R>, 3, 2>,
@@ -475,21 +566,6 @@ where
 {
     let rank = world.rank() as usize;
     let vol = dims[0] * dims[1] * dims[2];
-    {
-        let legacy = R2cPlan::<R, 3, 2>::from_shape_with_method(
-            Arc::clone(topology),
-            dims,
-            extra.clone(),
-            method,
-        )
-        .map_err(|e| e.to_string())?;
-        let unified = r2c_plan::<R>(topology, dims, &extra, method, provider, None)?;
-        assert_same_route(
-            "dist_r2c_oop",
-            (unified.input_pencil(), unified.output_pencil(), &extra),
-            (legacy.input_pencil(), legacy.output_pencil(), &extra),
-        )?;
-    }
 
     struct State<R: FftReal> {
         plan: MpiFftPlan<R, Complex<R>, 3, 2>,
@@ -582,24 +658,6 @@ where
 {
     let rank = world.rank() as usize;
     let vol = dims[0] * dims[1] * dims[2];
-    {
-        let complex_shape = [dims[0] / 2 + 1, dims[1], dims[2]];
-        let legacy = C2rPlan::<R, 3, 2>::from_shape_with_selection_and_layout(
-            Arc::clone(topology),
-            complex_shape,
-            dims[0],
-            extra.clone(),
-            pencil_fft::AxisSelection::all(),
-            layout(method),
-        )
-        .map_err(|e| e.to_string())?;
-        let unified = c2r_plan::<R>(topology, dims, &extra, method, provider, None)?;
-        assert_same_route(
-            "dist_c2r_oop",
-            (unified.input_pencil(), unified.output_pencil(), &extra),
-            (legacy.input_pencil(), legacy.output_pencil(), &extra),
-        )?;
-    }
 
     struct State<R: FftReal> {
         plan: MpiFftPlan<Complex<R>, R, 3, 2>,
@@ -668,6 +726,7 @@ where
 }
 
 /// The suite's declared `fftw` + R2R/DHT blind spot, recorded as the skip note.
+#[cfg(not(measured_e2))]
 const FFTW_REAL_SAME_SKIP: &str = "unified-engine fftw R2R/DHT lands in E2";
 
 /// The legacy route's note for a row whose provider is not available on every rank.
@@ -675,7 +734,7 @@ const FFTW_UNAVAILABLE_SKIP: &str = "fftw runtime unavailable";
 
 /// The real-to-real cells this module claims on [`MpiFftPlan`].
 #[derive(Clone, Copy)]
-enum RealSame {
+pub(super) enum RealSame {
     Dct2,
     Dht,
 }
@@ -744,89 +803,63 @@ fn real_same_plan<R>(
     dims: [usize; 3],
     extra: ExtraShape,
     method: TransposeMethod,
+    provider: Provider,
+    window: Option<&mut alloc_counter::PeakWindow>,
 ) -> Result<MpiFftPlan<R, R, 3, 2>, String>
 where
-    R: FftReal + Equivalence,
+    R: FftReal + Equivalence + TensorScalar,
 {
+    #[cfg(measured_e2)]
+    let mut window = window;
+    #[cfg(measured_e2)]
+    let engine = alloc_counter::serial_engine(provider == Provider::Fftw, window.as_deref_mut());
+    #[cfg(not(measured_e2))]
+    let _ = (provider, window);
     let input = Pencil::new_default(Arc::clone(topology), dims).map_err(|e| e.to_string())?;
-    let plan = match kind {
-        // The default options are DCT-II over all axes with `R2rNorm::None`.
-        RealSame::Dct2 => MpiFftPlan::r2rn(input, extra, &R2rnOptions::default(), layout(method)),
-        RealSame::Dht => MpiFftPlan::dhtn(input, extra, &DhtnOptions::default(), layout(method)),
-    };
-    plan.map_err(|e| e.to_string())
-}
-
-/// Requires the unified endpoints to match the legacy ones, outside every allocation window.
-fn assert_same_real_same_route<R>(
-    kind: RealSame,
-    label: &str,
-    topology: &Arc<MpiTopology<2>>,
-    dims: [usize; 3],
-    extra: &ExtraShape,
-    method: TransposeMethod,
-    unified: &MpiFftPlan<R, R, 3, 2>,
-) -> Result<(), String>
-where
-    R: FftReal + Equivalence,
-{
-    let (input, output) = match kind {
-        RealSame::Dct2 => {
-            let legacy = R2rPlan::<R, 3, 2>::from_shape_with_method(
-                Arc::clone(topology),
-                dims,
-                extra.clone(),
-                [Some(R2rKind::DctII); 3],
-                method,
-            )
-            .map_err(|e| e.to_string())?;
-            (
-                Arc::clone(legacy.input_pencil()),
-                Arc::clone(legacy.output_pencil()),
-            )
+    let layout = layout(method);
+    #[cfg(not(measured_e2))]
+    {
+        match kind {
+            RealSame::Dct2 => MpiFftPlan::r2rn(input, extra, &R2rnOptions::default(), layout),
+            RealSame::Dht => MpiFftPlan::dhtn(input, extra, &DhtnOptions::default(), layout),
         }
-        RealSame::Dht => {
-            let legacy = DhtPlan::<R, 3, 2>::from_shape_with_method(
-                Arc::clone(topology),
-                dims,
-                extra.clone(),
-                method,
-            )
-            .map_err(|e| e.to_string())?;
-            (
-                Arc::clone(legacy.input_pencil()),
-                Arc::clone(legacy.output_pencil()),
-            )
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(measured_e2)]
+    {
+        let plan = match kind {
+            RealSame::Dct2 => {
+                MpiFftPlan::r2rn_with_engine(input, extra, &R2rnOptions::default(), layout, engine)
+            }
+            RealSame::Dht => {
+                MpiFftPlan::dhtn_with_engine(input, extra, &DhtnOptions::default(), layout, engine)
+            }
         }
-    };
-    assert_same_route(
-        label,
-        (unified.input_pencil(), unified.output_pencil(), extra),
-        (&input, &output, extra),
-    )
+        .map_err(|e| e.to_string())?;
+        if let Some(window) = window {
+            window.record_plan_ready();
+        }
+        Ok(plan)
+    }
 }
 
 fn real_same_oop<R>(
     kind: RealSame,
     world: &SimpleCommunicator,
-    topology: &Arc<MpiTopology<2>>,
-    dims: [usize; 3],
+    (topology, dims): (&Arc<MpiTopology<2>>, [usize; 3]),
     extra: ExtraShape,
     method: TransposeMethod,
+    provider: Provider,
     mode: Mode,
 ) -> Result<CellOutcome, String>
 where
-    R: BenchScalar + FftReal + Equivalence,
+    R: BenchScalar + FftReal + Equivalence + TensorScalar,
+    Complex<R>: Equivalence,
 {
     let rank = world.rank() as usize;
     let label = kind.label(false);
     let vol = kind.tolerance_scale(dims);
     let scale = kind.inverse_scale(dims);
-    {
-        // Route calibration sits outside every allocation and timing window.
-        let unified = real_same_plan::<R>(kind, topology, dims, extra.clone(), method)?;
-        assert_same_real_same_route(kind, label, topology, dims, &extra, method, &unified)?;
-    }
 
     struct State<R: FftReal> {
         plan: MpiFftPlan<R, R, 3, 2>,
@@ -837,9 +870,17 @@ where
         scale: f64,
     }
     let build = |seed_mid: bool,
-                 _window: Option<&mut alloc_counter::PeakWindow>|
+                 window: Option<&mut alloc_counter::PeakWindow>|
      -> Result<State<R>, String> {
-        let plan = real_same_plan::<R>(kind, topology, dims, extra.clone(), method)?;
+        let plan = real_same_plan::<R>(
+            kind,
+            topology,
+            dims,
+            extra.clone(),
+            method,
+            provider,
+            window,
+        )?;
         let mut src =
             PencilArray::from_elem(Arc::clone(plan.input_pencil()), extra.clone(), R::zero_r())
                 .map_err(|e| e.to_string())?;
@@ -905,23 +946,20 @@ where
 fn real_same_inplace<R>(
     kind: RealSame,
     world: &SimpleCommunicator,
-    topology: &Arc<MpiTopology<2>>,
-    dims: [usize; 3],
+    (topology, dims): (&Arc<MpiTopology<2>>, [usize; 3]),
     extra: ExtraShape,
     method: TransposeMethod,
+    provider: Provider,
     mode: Mode,
 ) -> Result<CellOutcome, String>
 where
-    R: BenchScalar + FftReal + Equivalence,
+    R: BenchScalar + FftReal + Equivalence + TensorScalar,
+    Complex<R>: Equivalence,
 {
     let rank = world.rank() as usize;
     let label = kind.label(true);
     let vol = kind.tolerance_scale(dims);
     let scale = kind.inverse_scale(dims);
-    {
-        let unified = real_same_plan::<R>(kind, topology, dims, extra.clone(), method)?;
-        assert_same_real_same_route(kind, label, topology, dims, &extra, method, &unified)?;
-    }
 
     struct State<R: FftReal> {
         plan: MpiFftPlan<R, R, 3, 2>,
@@ -932,8 +970,16 @@ where
     let run = MpiFftRunOptions::default();
     dist_measure_inplace(
         (world, mode),
-        |_window: Option<&mut alloc_counter::PeakWindow>| {
-            let plan = real_same_plan::<R>(kind, topology, dims, extra.clone(), method)?;
+        |window: Option<&mut alloc_counter::PeakWindow>| {
+            let plan = real_same_plan::<R>(
+                kind,
+                topology,
+                dims,
+                extra.clone(),
+                method,
+                provider,
+                window,
+            )?;
             let mut arr = plan.allocate_in_place().map_err(|e| e.to_string())?;
             {
                 let mut v = arr.view_mut().map_err(|e| e.to_string())?;
