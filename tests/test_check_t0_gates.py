@@ -75,6 +75,10 @@ def setup_mini_repo(root: pathlib.Path) -> pathlib.Path:
     gates_cfg = yaml.safe_load(GATES_YAML.read_text(encoding="utf-8"))
     gates_cfg["active_t0_baselines"] = {}
     gates_cfg["thresholds"].pop("e0_fft_memory_calibration", None)
+    # The mini repo also exercises pre-cutover recordings. Opt in when testing the new rule.
+    noise = gates_cfg["noise_disqualification"]
+    noise.get("set_median_suites", {}).pop("pencil-local", None)
+    noise.pop("legacy_two_set_local_t0", None)
     (root / "benchmarks" / "t0-gates.yaml").write_text(yaml.safe_dump(gates_cfg), encoding="utf-8")
     shutil.copyfile(
         REPO_ROOT / "scripts" / "check_t0_gates.py", root / "scripts" / "check_t0_gates.py"
@@ -194,6 +198,7 @@ def write_declared_suite_run(
     register_active_t0: bool = True,
     t0_registration_commit: str | None = None,
     repetitions: int = 7,
+    aa: int = 2,
 ) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     suite_cfg = yaml.safe_load(
@@ -474,26 +479,16 @@ def write_declared_suite_run(
         write_group_csv(vname, group_cells, ["rustfft", "fftw"], {}, verified_only=True)
         verify_files.append(vname)
 
-        r0 = f"run0-{regime}-{thr}t.csv"
-        write_group_csv(
-            r0,
-            group_cells,
-            ["rustfft", "fftw"],
-            {"rustfft": s0, "fftw": fftw_s},
-            verified_only=False,
-        )
-        result_files.append(r0)
-
-        if not omit_second_set:
-            r1 = f"run1-{regime}-{thr}t.csv"
+        for idx in range(aa):
+            if idx == 1 and omit_second_set:
+                continue
+            name = f"run{idx}-{regime}-{thr}t.csv"
+            order = ["rustfft", "fftw"] if idx % 2 == 0 else ["fftw", "rustfft"]
             write_group_csv(
-                r1,
-                group_cells,
-                ["fftw", "rustfft"],
-                {"rustfft": s1, "fftw": fftw_s},
+                name, group_cells, order, {"rustfft": s0 if idx == 0 else s1, "fftw": fftw_s},
                 verified_only=False,
             )
-            result_files.append(r1)
+            result_files.append(name)
 
     alloc_record = allocation.judge(cpu_sets, sidecars_by_thr, cpulists, required="declared")
     eff_harness_commit = harness_commit
@@ -584,7 +579,7 @@ def write_declared_suite_run(
             "row_rotation_step": 1,
         },
         "run_spec": {
-            "aa": 2,
+            "aa": aa,
             "dtypes": spec_dtypes,
             "engines": spec_engines,
             "populations": spec_pops,
@@ -829,7 +824,7 @@ def write_declared_suite_run(
                 "t0_run": pin_name,
                 "t0_evidence_sha256": ev_sha,
                 "reps": repetitions,
-                "aa": 2,
+                "aa": aa,
                 "prime_ms": priming_ms,
             }
             comp_row_d: dict[str, object] = {
@@ -849,6 +844,11 @@ def write_declared_suite_run(
             RUNNER.append_premeasurement_ledger_row(ledger_path, comp_row_d)
 
 
+def write_eight_set_local_run(repo: pathlib.Path, run: pathlib.Path, **kwargs) -> None:
+    write_declared_suite_run(repo, run, "pencil-local", aa=8, **kwargs)
+    assert CHECKER.write_set_medians(run, repo, repo / "benchmarks" / "t0-gates.yaml")
+
+
 class CheckT0GatesContractTests(unittest.TestCase):
     def test_real_declared_suite_cell_counts_and_full_local_grid(self) -> None:
         local_cells = CHECKER.declared_suite_cells(REPO_ROOT, "pencil-local")
@@ -860,7 +860,7 @@ class CheckT0GatesContractTests(unittest.TestCase):
             root = pathlib.Path(tmp)
             full_run = root / "full-local"
             partial_run = root / "partial-local"
-            write_declared_suite_run(REPO_ROOT, full_run, "pencil-local")
+            write_eight_set_local_run(REPO_ROOT, full_run)
             code_ok, lines_ok = CHECKER.evaluate(
                 GATES_YAML,
                 full_run,
@@ -890,6 +890,52 @@ class CheckT0GatesContractTests(unittest.TestCase):
                 ),
                 lines_partial,
             )
+
+    def test_published_two_set_local_t0_keeps_its_original_self_check(self) -> None:
+        legacy_dir = REPO_ROOT / "data/results/xeon6226r-cpu/pencil-local/20261209T055213Z"
+
+        def check(config=None):
+            return CHECKER.evaluate(
+                GATES_YAML, legacy_dir, legacy_dir, legacy_dir / "gates.json",
+                legacy_dir / "gates.json", repo_root=REPO_ROOT, gates_config_override=config,
+            )
+
+        code, lines = check()
+        self.assertEqual(code, 0, lines)
+        config = yaml.safe_load(GATES_YAML.read_text(encoding="utf-8"))
+        key = "xeon6226r-cpu/pencil-local/20261209T055213Z"
+        config["noise_disqualification"]["legacy_two_set_local_t0"][key] = "0" * 64
+        code, lines = check(config)
+        self.assertEqual(code, 1, lines)
+        self.assertIn("legacy two-set T0 evidence digest mismatch", "\n".join(lines))
+
+    def test_new_local_t0_requires_eight_sets_and_rejects_a_busy_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            two = root / "new-two-sets"
+            eight = root / "new-eight-sets"
+            write_declared_suite_run(REPO_ROOT, two, "pencil-local")
+            write_declared_suite_run(REPO_ROOT, eight, "pencil-local", aa=8)
+
+            def check(run):
+                gates = run / "gates.json"
+                return CHECKER.evaluate(GATES_YAML, run, run, gates, gates, repo_root=REPO_ROOT)
+
+            self.assertTrue(CHECKER.write_set_medians(two, REPO_ROOT, GATES_YAML))
+            code, lines = check(two)
+            self.assertEqual(code, 1, lines)
+            self.assertIn("aa=2 < set_median_suites.pencil-local=8", "\n".join(lines))
+            code, lines = check(eight)
+            self.assertEqual(code, 1, lines)
+            self.assertIn("set-medians.json", "\n".join(lines))
+
+            guard = eight / "run3-local-1d-1t.guard"
+            with guard.open("a", encoding="utf-8") as handle:
+                handle.write("pinned.sh: cpus 16 busy after run (attempt 1); discarding it\n")
+            self.assertTrue(CHECKER.write_set_medians(eight, REPO_ROOT, GATES_YAML))
+            code, lines = check(eight)
+            self.assertEqual(code, 2, lines)
+            self.assertIn("post-run CPU busy violation", "\n".join(lines))
 
     def test_clean_candidate_and_self_check_pass_with_exit_0(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -4049,7 +4095,7 @@ class CheckT0GatesContractTests(unittest.TestCase):
             run_dir = (
                 repo / "data" / "results" / "xeon6226r-cpu" / "pencil-local" / "20261207T000000Z"
             )
-            write_declared_suite_run(repo, run_dir, "pencil-local")
+            write_eight_set_local_run(repo, run_dir)
 
             gdata = json.loads((run_dir / "gates.json").read_text(encoding="utf-8"))
             self.assertEqual(len(gdata["cells"]), 176)
@@ -4465,10 +4511,9 @@ class CheckT0GatesContractTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CAMPAIGN_ROOT": str(repo)}):
                 # Stage 1: Record T0_1 at H0, publish report, register active_t0_baselines, merge as H1.
                 t0_1 = sdir / "20261207T000100Z"
-                write_declared_suite_run(
+                write_eight_set_local_run(
                     repo,
                     t0_1,
-                    "pencil-local",
                     commit=T0_SHA,
                     timestamp="2026-12-07T00:01:00Z",
                     harness_commit=h0,
@@ -4512,7 +4557,7 @@ class CheckT0GatesContractTests(unittest.TestCase):
                     T0_SHA,
                     None,
                     g_t0_1["measured_cpu_policies"],
-                    candidate_args=["xeon6226r-cpu", "pencil-local"],
+                    candidate_args=["xeon6226r-cpu", "pencil-local", "--aa", "8"],
                     now_utc=datetime.datetime.fromisoformat("2026-12-07T00:10:00+00:00"),
                     live_host=m_t0_1["host"],
                     live_rustc_first=g_t0_1["build_rustc"],
@@ -4525,10 +4570,9 @@ class CheckT0GatesContractTests(unittest.TestCase):
                     ["git", "-C", str(ext_clone), "checkout", "-q", cand1_sha], check=True
                 )
                 cand_1 = sdir / "20261207T001200Z"
-                write_declared_suite_run(
+                write_eight_set_local_run(
                     repo,
                     cand_1,
-                    "pencil-local",
                     commit=cand1_sha,
                     elf_sha="c" * 64,
                     timestamp="2026-12-07T00:12:00Z",
@@ -4606,17 +4650,16 @@ class CheckT0GatesContractTests(unittest.TestCase):
                         T0_SHA,
                         None,
                         g_t0_1["measured_cpu_policies"],
-                        candidate_args=["xeon6226r-cpu", "pencil-local"],
+                        candidate_args=["xeon6226r-cpu", "pencil-local", "--aa", "8"],
                         now_utc=datetime.datetime.fromisoformat("2026-12-07T00:20:00+00:00"),
                         live_host=m_t0_1["host"],
                         live_rustc_first=g_t0_1["build_rustc"],
                     )
                 self.assertIn("measurement-affecting paths", str(drift_pre_exc.exception))
                 cand_drift = pathlib.Path(tmp) / "cand-drift-out"
-                write_declared_suite_run(
+                write_eight_set_local_run(
                     repo,
                     cand_drift,
-                    "pencil-local",
                     commit=cand1_sha,
                     elf_sha="9" * 64,
                     timestamp="2026-12-07T00:20:00Z",
@@ -4642,10 +4685,9 @@ class CheckT0GatesContractTests(unittest.TestCase):
 
                 # Stage 3: 72-hour T0_2 refresh (raw evidence + active_t0_baselines update; result/ stays at cand1).
                 t0_2 = sdir / "20261210T010500Z"
-                write_declared_suite_run(
+                write_eight_set_local_run(
                     repo,
                     t0_2,
-                    "pencil-local",
                     commit=T0_SHA,
                     timestamp="2026-12-10T01:05:00Z",
                     harness_commit=h2,
@@ -4737,10 +4779,9 @@ class CheckT0GatesContractTests(unittest.TestCase):
                     ["git", "-C", str(ext_clone), "checkout", "-q", cand2_sha], check=True
                 )
                 cand_2 = sdir / "20261210T012000Z"
-                write_declared_suite_run(
+                write_eight_set_local_run(
                     repo,
                     cand_2,
-                    "pencil-local",
                     commit=cand2_sha,
                     elf_sha="d" * 64,
                     timestamp="2026-12-10T01:20:00Z",
@@ -9247,10 +9288,9 @@ class CheckT0GatesContractTests(unittest.TestCase):
             )
             (pub_repo / "result").mkdir(parents=True, exist_ok=True)
             pub_t0 = pub_repo / "data" / "results" / "xeon6226r-cpu" / "pencil-local" / "20261207T044000Z"
-            write_declared_suite_run(
+            write_eight_set_local_run(
                 pub_repo,
                 pub_t0,
-                "pencil-local",
                 commit=T0_SHA,
                 timestamp="2026-12-07T04:40:00Z",
             )
@@ -9800,10 +9840,9 @@ class CheckT0GatesContractTests(unittest.TestCase):
                 .strip()
             )
             shutil.rmtree(pub_t0)
-            write_declared_suite_run(
+            write_eight_set_local_run(
                 pub_repo,
                 pub_t0,
-                "pencil-local",
                 commit=T0_SHA,
                 timestamp="2026-12-07T04:40:00Z",
                 harness_commit=h0_pub,
@@ -9921,10 +9960,9 @@ class CheckT0GatesContractTests(unittest.TestCase):
                 / "pencil-local"
                 / "20261207T045500Z"
             )
-            write_declared_suite_run(
+            write_eight_set_local_run(
                 pub_repo,
                 pub_cand,
-                "pencil-local",
                 commit=cand_commit_pub,
                 elf_sha="9" * 64,
                 timestamp="2026-12-07T04:55:00Z",

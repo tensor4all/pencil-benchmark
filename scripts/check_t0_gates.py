@@ -1147,6 +1147,16 @@ def validate_gates_config(cfg: object, source: pathlib.Path) -> tuple[str, dict,
         parse_cfg_nonneg_int(
             source, f"noise_disqualification.set_median_suites.{suite_id}", min_sets, min_val=4
         )
+    legacy = noise_cfg.get("legacy_two_set_local_t0", {})
+    legacy_field = f"{source}: noise_disqualification.legacy_two_set_local_t0"
+    if not isinstance(legacy, dict):
+        raise ValueError(f"{legacy_field} must map <profile>/pencil-local/<run> to an evidence SHA-256")
+    for name, digest in legacy.items():
+        parts = name.split("/") if isinstance(name, str) else []
+        if (len(parts) != 3 or parts[1] != "pencil-local"
+                or not all(is_valid_t0_run_dir_name(part) for part in parts)
+                or not is_hex_digest(digest, 64)):
+            raise ValueError(f"{legacy_field}: invalid local T0 path or evidence digest at {name!r}")
     if noise_cfg.get("disqualify_on_post_run_busy_retry") is not True:
         raise ValueError(
             f"{source}: noise_disqualification.disqualify_on_post_run_busy_retry must be true"
@@ -3555,6 +3565,15 @@ def _evaluate_impl(
             out_evidence_blobs=base_evidence_blobs,
             gates_bytes_override=raw_base_gates_bytes,
         )
+        # Only a byte-identical historical T0 self-check can use the old noise rule.
+        data_root = root / "data" / "results"
+        if is_self_check and base_is_t0 and pinned_base_dir.is_relative_to(data_root):
+            run_key = pinned_base_dir.relative_to(data_root).as_posix()
+            legacy_digest = noise_cfg.get("legacy_two_set_local_t0", {}).get(run_key)
+            if legacy_digest is not None:
+                if compute_t0_evidence_sha256(pinned_base_dir, preloaded_blobs=base_evidence_blobs) != legacy_digest:
+                    raise ValueError(f"{pinned_base_dir}: legacy two-set T0 evidence digest mismatch")
+                noise_cfg = {**noise_cfg, "set_median_suites": {}}
         if is_self_check:
             cand_manifest = base_manifest
             cand_sets = base_sets
@@ -3744,6 +3763,7 @@ def _evaluate_impl(
                 ):
                     noisy.append(f"repeated outlier cell {canonical_key(key)}: outlier sets in both baseline and candidate")
         if noise_cfg.get("disqualify_on_post_run_busy_retry") is True:
+            skip_timed_busy = set_median_rule and cand_manifest["suite_id"] != "pencil-local"
             noisy.extend(
                 collect_post_run_busy_retries(
                     "baseline",
@@ -3751,7 +3771,7 @@ def _evaluate_impl(
                     base_manifest,
                     base_gmeta,
                     evidence_blobs=base_evidence_blobs,
-                    skip_timed=set_median_rule,
+                    skip_timed=skip_timed_busy,
                 )
             )
             if pinned_cand_dir != pinned_base_dir:
@@ -3762,7 +3782,7 @@ def _evaluate_impl(
                         cand_manifest,
                         cand_gmeta,
                         evidence_blobs=cand_evidence_blobs,
-                        skip_timed=set_median_rule,
+                        skip_timed=skip_timed_busy,
                     )
                 )
     except Exception as exc:  # noqa: BLE001
