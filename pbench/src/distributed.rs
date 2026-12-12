@@ -1428,6 +1428,26 @@ fn seed_analytic_3d_hermitian<R: BenchScalar>(
     }
 }
 
+/// Expected real value of the C2R forward transform of the seeded Hermitian
+/// spectrum at global point `g`.
+///
+/// When [`crate::local::asymmetric_mode_3d`] returns `[0, 0, 0]` the only
+/// non-zero mode coincides with DC: `seed_analytic_3d_hermitian` stores it as
+/// the single DC value `1.25`, so the conjugate-pair term must not be added a
+/// second time.
+fn analytic_3d_c2r_real_value(real_dims: [usize; 3], batch_idx: usize, g: [usize; 3]) -> f64 {
+    let sb = 1.0 + 0.125 * ((batch_idx % 8) as f64);
+    let [k0, k1, k2] = crate::local::asymmetric_mode_3d(real_dims);
+    if [k0, k1, k2] == [0, 0, 0] {
+        return 1.25 * sb;
+    }
+    let phi = TAU
+        * ((k0 as f64) * (g[0] as f64) / (real_dims[0] as f64)
+            + (k1 as f64) * (g[1] as f64) / (real_dims[1] as f64)
+            + (k2 as f64) * (g[2] as f64) / (real_dims[2] as f64));
+    sb * (1.25 + 2.0 * (0.375 * phi.cos() + 0.625 * phi.sin()))
+}
+
 fn check_analytic_3d_c2r_real<R: BenchScalar>(
     world: &SimpleCommunicator,
     label: &str,
@@ -1437,20 +1457,14 @@ fn check_analytic_3d_c2r_real<R: BenchScalar>(
 ) -> Result<(), String> {
     let batch_len = arr.extra_shape().dimensions()[0];
     let ranges = arr.pencil().local_ranges();
-    let [k0, k1, k2] = crate::local::asymmetric_mode_3d(real_dims);
     let mut local_max_err = 0.0_f64;
     let mut local_max_ref = 0.0_f64;
     for b in 0..batch_len {
-        let sb = 1.0 + 0.125 * ((b % 8) as f64);
         let idx_b = [b];
         for g0 in ranges[0].clone() {
             for g1 in ranges[1].clone() {
                 for g2 in ranges[2].clone() {
-                    let phi = TAU
-                        * ((k0 as f64) * (g0 as f64) / (real_dims[0] as f64)
-                            + (k1 as f64) * (g1 as f64) / (real_dims[1] as f64)
-                            + (k2 as f64) * (g2 as f64) / (real_dims[2] as f64));
-                    let want = sb * (1.25 + 2.0 * (0.375 * phi.cos() + 0.625 * phi.sin()));
+                    let want = analytic_3d_c2r_real_value(real_dims, b, [g0, g1, g2]);
                     let got = arr
                         .get_global(&idx_b, [g0, g1, g2])
                         .ok_or("missing global point in check_analytic_3d_c2r_real")?;
@@ -2335,4 +2349,26 @@ where
             )
         },
     )
+}
+
+#[cfg(test)]
+mod c2r_oracle_tests {
+    use super::analytic_3d_c2r_real_value;
+
+    #[test]
+    fn dc_only_shape_counts_the_mode_once() {
+        // 1x1x1 selects k=(0,0,0), which is the DC bin itself.
+        assert_eq!(analytic_3d_c2r_real_value([1, 1, 1], 0, [0, 0, 0]), 1.25);
+        assert_eq!(
+            analytic_3d_c2r_real_value([2, 1, 1], 1, [0, 0, 0]),
+            1.25 * 1.125
+        );
+    }
+
+    #[test]
+    fn declared_dist_len1_shape_keeps_the_pair_term() {
+        // 1x24x24 selects k=(0,2,3); at the origin phi=0, so the pair adds 2*0.375.
+        let want = analytic_3d_c2r_real_value([1, 24, 24], 0, [0, 0, 0]);
+        assert!((want - 2.0).abs() < 1e-12, "want={want}");
+    }
 }
