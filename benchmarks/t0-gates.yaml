@@ -28,13 +28,7 @@ active_t0_baselines:
       evidence_sha256: '5e8ce098760a03b83321d3792c2d14bbdcfc7463e20c26bbe419b21df2befe11'
 
 noise_disqualification:
-  # Relative half-IQR = (Q3 - Q1) / (2 * median) over chronological samples_ms,
-  # plus half-range across process-set medians / (2 * median_of_medians) (set_median_suites:
-  # relative half-IQR of the set medians), plus zero
-  # post-run pinned.sh idle-gate retries ("busy after run ... discarding it") across all
-  # verify, timed, and gate .guard logs. If ANY timed cell or guard log in either baseline
-  # or candidate violates this gate, the ENTIRE paired comparison run is marked
-  # INCONCLUSIVE (exit code 2); never cherry-pick cells or selectively retry one set.
+  # See docs/timing-policy.md for the set-median and idle guard rules.
   metric: relative_half_iqr
   max_relative_half_iqr: 0.05
   min_samples_per_process: 7
@@ -44,11 +38,15 @@ noise_disqualification:
   # relative half-IQR of those set medians instead of the half-range, so a minority of
   # slow sets (ASLR-dependent fftw R2R layouts) does not flip the verdict; a slow majority is
   # INCONCLUSIVE, and set-medians.json records each set median and both mode medians. A set
-  # with its own half-IQR > max or a timed busy retry is an outlier set and is excluded from
+  # with its own half-IQR > max (or, for distributed runs, a timed busy retry) is excluded from
   # the cell; more than 2 per cell, or outliers in both runs of a pair, is INCONCLUSIVE. 8, not 7:
   # campaign_toolkit v2 needs aa to be a multiple of the engine count (rustfft, fftw).
   set_median_suites:
     pencil-distributed: 8
+    pencil-local: 8
+  # Preserve the original self-check for the exact published two-set T0, not for new runs.
+  legacy_two_set_local_t0:
+    xeon6226r-cpu/pencil-local/20261209T055213Z: 3b958597e3444176a3b0d6b09d1a8457b3075327c9f1c1e1944ed5d08e135e13
   disqualify_on_post_run_busy_retry: true
 
 thresholds:

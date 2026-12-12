@@ -38,21 +38,21 @@ Run timed recordings only on a quiet machine declared in `benchmarks/profiles.ya
 `scripts/record_run.py` wraps `campaign_toolkit.record_run --no-publish`, records `<run-dir>/gates.json` (plus archived `pbench-launch` and `Cargo.lock.resolved`) via `scripts/record_gates.py`, and publishes via `scripts/publish_report.py` only after `scripts/check_t0_gates.py` passes:
 
 ```sh
-taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-local
-taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-distributed
+taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-local --aa 8
+taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-distributed --aa 8
 ```
 
 To inspect raw timing and gate outputs before publishing reports, pass `--no-publish` and run `record_run.py --no-publish` -> `record_gates.py --run-dir` -> `check_t0_gates.py` per suite (`record_gates.py --run-dir` automatically snapshots and archives the isolated per-pairing `pbench-launch` recorded in `<run-dir>/run.yaml` `binary.path`). Run `publish_report.py` and `gen_index.py` only when publishing the revision named in `pins/pencil-rs.rev`; for a 72-hour `T0` baseline refresh after `pins/pencil-rs.rev` has moved to an adopted candidate, pass `--checkout <t0-pencil-rs-checkout>` to `scripts/record_run.py` — or in the manual `--no-publish` flow, stop after `check_t0_gates.py --baseline-run` and register `T0` with `scripts/pin_active_t0.py` without overwriting `result/`:
 
 ```sh
 # Suite 1 (pencil-local): record timing -> collect & archive gates -> evaluate T0 gates
-taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-local --no-publish
+taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-local --aa 8 --no-publish
 python scripts/record_gates.py pencil-local --run-dir <local-run-dir>
 # Use --baseline-run <local-run-dir> when recording T0, or --candidate-run <local-run-dir> for non-T0 candidates:
 python scripts/check_t0_gates.py --baseline-run <local-run-dir>
 
 # Suite 2 (pencil-distributed): record timing -> collect & archive gates -> evaluate T0 gates
-taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-distributed --no-publish
+taskset -c 0-15 python scripts/record_run.py xeon6226r-cpu pencil-distributed --aa 8 --no-publish
 python scripts/record_gates.py pencil-distributed --run-dir <dist-run-dir>
 # Use --baseline-run <dist-run-dir> when recording T0, or --candidate-run <dist-run-dir> for non-T0 candidates:
 python scripts/check_t0_gates.py --baseline-run <dist-run-dir>
