@@ -24,8 +24,8 @@ active_t0_baselines:
       run: 20261209T055213Z
       evidence_sha256: 3b958597e3444176a3b0d6b09d1a8457b3075327c9f1c1e1944ed5d08e135e13
     pencil-distributed:
-      run: '20261211T141111Z-e0-t0'
-      evidence_sha256: '7801657e076f01fbae48f6ccc6511605e65af5792acbb0864736f4cd216c9dfe'
+      run: '20261211T173420Z-e0-t0'
+      evidence_sha256: '5e8ce098760a03b83321d3792c2d14bbdcfc7463e20c26bbe419b21df2befe11'
 
 noise_disqualification:
   # Relative half-IQR = (Q3 - Q1) / (2 * median) over chronological samples_ms,

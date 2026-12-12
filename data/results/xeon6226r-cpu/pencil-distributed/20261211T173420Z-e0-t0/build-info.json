@@ -1,0 +1,46 @@
+{
+  "pin": {
+    "PENCIL_REV": "26c11b0275b19c76314bd4e845537907de28d997",
+    "PENCIL_DIRTY": "false",
+    "PENCIL_DIR": "/tmp/pencil-e0-reserved.VfQ58C/t0",
+    "BIN_DIR": "/tmp/pencil-e0-reserved.VfQ58C/benchmark/target/pencil-rev/26c11b0275b1/builds/unpaired.h0muF7/bin",
+    "BUILD_FEATURES": "",
+    "PBENCH_BUILD_NONCE": "27e58ad7ad434afa870b3ab8f0a0be85"
+  },
+  "admission": {
+    "harness": {
+      "commit": "06464978d4542dea8f41026bfe1cb7aa117b30af",
+      "dirty": false,
+      "outputs_dirty": false,
+      "excluded_outputs": [
+        "data/results",
+        "result"
+      ],
+      "excluded_sibling_outputs": []
+    },
+    "toolkit": {
+      "commit": "6f2135c9f706b75732a67ed9801458604cf7f6b3",
+      "dirty": false,
+      "measured_path": "/tmp/t4a-src/campaign-toolkit"
+    },
+    "argv": [
+      "scripts/record_run.py",
+      "xeon6226r-cpu",
+      "pencil-distributed",
+      "--checkout",
+      "/tmp/pencil-e0-reserved.VfQ58C/t0",
+      "--aa",
+      "8",
+      "--label",
+      "e0-t0",
+      "--no-publish"
+    ]
+  },
+  "binary": {
+    "path": "/tmp/pencil-e0-reserved.VfQ58C/benchmark/target/pencil-rev/26c11b0275b1/builds/unpaired.h0muF7/bin/pbench-launch",
+    "sha256": "8bcb6a0ab7cae25f20c62461d1b4598b6b60f1d6c9501f5dcdcdfd1bbd3e893f"
+  },
+  "rustc": "rustc 1.96.0 (ac68faa20 2026-05-25)\nbinary: rustc\ncommit-hash: ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96\ncommit-date: 2026-05-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.96.0\nLLVM version: 22.1.2\n",
+  "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)\nrelease: 1.96.0\ncommit-hash: 30a34c6821b57de0aaec83a901aca39f88f6778c\ncommit-date: 2026-05-25\nhost: x86_64-unknown-linux-gnu\nlibgit2: 1.9.2 (sys:0.20.4 vendored)\nlibcurl: 8.19.0-DEV (sys:0.4.87+curl-8.19.0 vendored ssl:OpenSSL/3.5.4)\nssl: OpenSSL 3.5.4 30 Sep 2025\nos: Ubuntu 26.4.0 (resolute) [64-bit]\n",
+  "env": {}
+}
