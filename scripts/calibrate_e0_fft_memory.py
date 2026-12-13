@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 
 from check_t0_gates import (
-    CPU_ENGINE_PEAK_FAMILIES,
+    E0_ENGINE_PEAK_FAMILIES,
     E0_FFT_BUILD_FIELDS,
     calibrated_fft_peak_bytes,
     gate_memory_fingerprint,
@@ -81,7 +81,7 @@ def main() -> None:
     cells = {}
     for key, current in sorted(candidate.items()):
         parts = key.split("/")
-        if parts[1] not in CPU_ENGINE_PEAK_FAMILIES:
+        if parts[1] not in E0_ENGINE_PEAK_FAMILIES:
             continue
         old = t0[key]
         base_peak = old["max_rank_peak_live_bytes"]

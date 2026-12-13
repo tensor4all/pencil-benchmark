@@ -11,14 +11,26 @@ use pencil_array::{
 };
 #[cfg(not(measured_tenferro))]
 use pencil_fft::LocalC2cNdPlan;
-use pencil_fft::{
-    FftReal, LocalC2cPlan, LocalDhtPlan, LocalR2cPlan, LocalR2rPlan, PlanOptions, R2rKind,
-    R2rScalar,
-};
+use pencil_fft::{FftReal, R2rKind, R2rScalar};
+#[cfg(not(measured_e2))]
+use pencil_fft::{LocalC2cPlan, LocalDhtPlan, LocalR2cPlan, LocalR2rPlan, PlanOptions};
 
 use crate::alloc_counter;
 use crate::{BenchScalar, CellOutcome, CpuEnginePeakWindows, GateMetrics, Mode, ShapeSpec};
 
+#[cfg(measured_e2)]
+mod tenferro_1d;
+
+#[cfg(not(measured_e2))]
+use pencil_fft::R2rScalar as LineScalar;
+#[cfg(measured_e2)]
+use tenferro_1d::{eval_c2c_1d, eval_dht_1d, eval_r2c_1d, eval_r2r_1d};
+#[cfg(measured_e2)]
+use tenferro_tensor::TensorScalar as LineScalar;
+
+#[cfg(measured_e2)]
+use crate::distributed::fftw_available;
+#[cfg(not(measured_e2))]
 pub fn fftw_available() -> bool {
     LocalC2cPlan::<f32>::new_fftw(4, PlanOptions::default()).is_ok()
         && LocalC2cPlan::<f64>::new_fftw(4, PlanOptions::default()).is_ok()
@@ -33,7 +45,8 @@ pub fn run_local_cell<R>(
     mode: Mode,
 ) -> Result<CellOutcome, String>
 where
-    R: BenchScalar + FftReal + R2rScalar<Real = R> + NdC2cScalar,
+    R: BenchScalar + FftReal + R2rScalar<Real = R> + NdC2cScalar + LineScalar,
+    Complex<R>: LineScalar,
 {
     let use_fftw = match row {
         "rustfft" => false,
@@ -226,10 +239,7 @@ fn measure_local_impl<P>(
                     }),
                     (None, None) => None,
                     _ => {
-                        return Err(
-                            "one c2c_nd_inplace window built a CpuEngine and the other did not"
-                                .to_string(),
-                        );
+                        return Err("only one local gate window built a CpuEngine".to_string());
                     }
                 },
             })))
@@ -326,6 +336,25 @@ fn check_1d_fourier_mode<R: BenchScalar>(
     Ok(())
 }
 
+fn check_c2c_1d_mode<R: BenchScalar>(len: usize, spectrum: &[Complex<R>]) -> Result<(), String> {
+    let k = usize::from(len > 1);
+    check_1d_fourier_mode("c2c_1d", len, spectrum[k], |j| {
+        let v = R::sample_complex(j);
+        (R::to_f64(v.re), R::to_f64(v.im))
+    })
+}
+
+fn check_r2c_1d_mode<R: BenchScalar>(
+    real_len: usize,
+    spectrum: &[Complex<R>],
+) -> Result<(), String> {
+    let k = usize::from(real_len > 1);
+    check_1d_fourier_mode("r2c_1d", real_len, spectrum[k], |j| {
+        (R::to_f64(R::sample_real(j)), 0.0)
+    })
+}
+
+#[cfg(not(measured_e2))]
 fn eval_c2c_1d<R: BenchScalar + FftReal>(
     len: usize,
     batch: usize,
@@ -376,13 +405,7 @@ fn eval_c2c_1d<R: BenchScalar + FftReal>(
                 .forward(&s.src, &mut s.mid, &mut s.scratch)
                 .map_err(|e| e.to_string())
         },
-        |s| {
-            let k = usize::from(len > 1);
-            check_1d_fourier_mode("c2c_1d", len, s.mid[k], |j| {
-                let v = R::sample_complex(j);
-                (R::to_f64(v.re), R::to_f64(v.im))
-            })
-        },
+        |s| check_c2c_1d_mode::<R>(len, &s.mid),
         |s| {
             s.plan
                 .inverse(&s.mid, &mut s.dst, &mut s.scratch)
@@ -423,6 +446,20 @@ fn analytic_c2r_1d_inverse_real<R: BenchScalar>(real_len: usize, batch_idx: usiz
     R::from_f64(y / (real_len as f64))
 }
 
+fn fill_analytic_c2r_1d_spec<R: BenchScalar>(
+    spec: &mut [Complex<R>],
+    real_len: usize,
+    batch: usize,
+) {
+    let complex_len = real_len / 2 + 1;
+    for b in 0..batch {
+        for k in 0..complex_len {
+            spec[b * complex_len + k] = analytic_c2r_1d_spec(real_len, b, k);
+        }
+    }
+}
+
+#[cfg(not(measured_e2))]
 fn eval_r2c_1d<R: BenchScalar + FftReal>(
     real_len: usize,
     batch: usize,
@@ -441,13 +478,8 @@ fn eval_r2c_1d<R: BenchScalar + FftReal>(
         }
     };
 
-    let fill_analytic_spec = |spec: &mut [Complex<R>]| {
-        for b in 0..batch {
-            for k in 0..complex_len {
-                spec[b * complex_len + k] = analytic_c2r_1d_spec(real_len, b, k);
-            }
-        }
-    };
+    let fill_analytic_spec =
+        |spec: &mut [Complex<R>]| fill_analytic_c2r_1d_spec::<R>(spec, real_len, batch);
 
     struct State<R: FftReal> {
         plan: LocalR2cPlan<R>,
@@ -543,12 +575,7 @@ fn eval_r2c_1d<R: BenchScalar + FftReal>(
                     .forward(&s.src, &mut s.spec, &mut s.real_line, &mut s.scratch)
                     .map_err(|e| e.to_string())
             },
-            |s| {
-                let k = usize::from(real_len > 1);
-                check_1d_fourier_mode("r2c_1d", real_len, s.spec[k], |j| {
-                    (R::to_f64(R::sample_real(j)), 0.0)
-                })
-            },
+            |s| check_r2c_1d_mode::<R>(real_len, &s.spec),
             |s| {
                 s.plan
                     .inverse(&s.spec, &mut s.dst, &mut s.complex_line, &mut s.scratch)
@@ -592,6 +619,26 @@ fn r2r_coeff(kind: R2rKind, n: usize, k: usize, j: usize) -> f64 {
     }
 }
 
+fn check_r2r_1d_mode<R: BenchScalar + R2rScalar<Real = R>>(
+    len: usize,
+    kind: R2rKind,
+    line: &[R],
+) -> Result<(), String> {
+    let k = usize::from(len > 1);
+    let want: f64 = (0..len)
+        .map(|j| R::to_f64(R::sample_real(j)) * r2r_coeff(kind, len, k, j))
+        .sum();
+    let got = R::to_f64(line[k]);
+    let tol = R::tol() * (1.0 + len as f64) * (1.0 + want.abs());
+    if !got.is_finite() || (got - want).abs() > tol {
+        return Err(format!(
+            "MISMATCH r2r_1d {kind:?} mode {k}: got {got}, want {want}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(measured_e2))]
 fn eval_r2r_1d<R>(
     len: usize,
     batch: usize,
@@ -650,20 +697,7 @@ where
                 .forward(&s.src, &mut s.mid, &mut s.emb, &mut s.scratch)
                 .map_err(|e| e.to_string())
         },
-        |s| {
-            let k = usize::from(len > 1);
-            let want: f64 = (0..len)
-                .map(|j| R::to_f64(R::sample_real(j)) * r2r_coeff(kind, len, k, j))
-                .sum();
-            let got = R::to_f64(s.mid[k]);
-            let tol = R::tol() * (1.0 + len as f64) * (1.0 + want.abs());
-            if !got.is_finite() || (got - want).abs() > tol {
-                return Err(format!(
-                    "MISMATCH r2r_1d {kind:?} mode {k}: got {got}, want {want}"
-                ));
-            }
-            Ok(())
-        },
+        |s| check_r2r_1d_mode::<R>(len, kind, &s.mid),
         |s| {
             s.plan
                 .inverse(&s.mid, &mut s.dst, &mut s.emb, &mut s.scratch)
@@ -681,6 +715,23 @@ where
     )
 }
 
+fn check_dht_1d_mode<R: BenchScalar>(len: usize, line: &[R]) -> Result<(), String> {
+    let k = usize::from(len > 1);
+    let want: f64 = (0..len)
+        .map(|j| {
+            let angle = TAU * (j as f64) * (k as f64) / (len as f64);
+            R::to_f64(R::sample_real(j)) * (angle.cos() + angle.sin())
+        })
+        .sum();
+    let got = R::to_f64(line[k]);
+    let tol = R::tol() * (1.0 + len as f64) * (1.0 + want.abs());
+    if !got.is_finite() || (got - want).abs() > tol {
+        return Err(format!("MISMATCH dht_1d mode {k}: got {got}, want {want}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(measured_e2))]
 fn eval_dht_1d<R>(
     len: usize,
     batch: usize,
@@ -737,21 +788,7 @@ where
                 .forward(&s.src, &mut s.mid, &mut s.emb, &mut s.scratch)
                 .map_err(|e| e.to_string())
         },
-        |s| {
-            let k = usize::from(len > 1);
-            let want: f64 = (0..len)
-                .map(|j| {
-                    let angle = TAU * (j as f64) * (k as f64) / (len as f64);
-                    R::to_f64(R::sample_real(j)) * (angle.cos() + angle.sin())
-                })
-                .sum();
-            let got = R::to_f64(s.mid[k]);
-            let tol = R::tol() * (1.0 + len as f64) * (1.0 + want.abs());
-            if !got.is_finite() || (got - want).abs() > tol {
-                return Err(format!("MISMATCH dht_1d mode {k}: got {got}, want {want}"));
-            }
-            Ok(())
-        },
+        |s| check_dht_1d_mode::<R>(len, &s.mid),
         |s| {
             s.plan
                 .inverse(&s.mid, &mut s.dst, &mut s.emb, &mut s.scratch)

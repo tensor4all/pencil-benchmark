@@ -281,3 +281,20 @@ jobs:
             --expected-cand-commit "$POST_T0_REV" \
             --ranks 4 \
             "${EXTRA_VERIFY_FLAGS[@]}"
+
+      - name: Check out the E2 API fixture independently of the campaign pin
+        uses: actions/checkout@v4
+        with:
+          repository: tensor4all/pencil-rs
+          ref: 407b0846c4d0ff7d06f07729d97a06271360da2b
+          path: extern/pencil-e2
+          persist-credentials: false
+
+      - name: Verify both E2 providers and the exact retired families without timing
+        env:
+          OMPI_MCA_btl_vader_single_copy_mechanism: none
+          RUSTUP_TOOLCHAIN: 1.96.0
+        run: |
+          ./scripts/build_for_pencil_rev.sh extern/pencil-e2 "$RUNNER_TEMP/e2.env" pbench-launch
+          source "$RUNNER_TEMP/e2.env"
+          python3 scripts/verify_e2.py "$BIN_DIR/pbench-launch"
